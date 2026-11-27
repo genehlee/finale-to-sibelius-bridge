@@ -4,10 +4,28 @@
   "version": "0.1.0",
   "identifier": "org.opensource.finale2sibelius",
   "build": {
-    "beforeDevCommand": "npm run dev",
+    "beforeDevCommand": "npm run icons && npm run dev",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "npm run build",
+    "beforeBuildCommand": "npm run icons && npm run build",
     "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Finale (.musx) to Sibelius Bridge",
+        "width": 780,
+        "height": 760,
+        "minWidth": 620,
+        "minHeight": 580,
+        "resizable": true,
+        "dragDropEnabled": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost; style-src 'self' 'unsafe-inline'; script-src 'self'",
+      "devCsp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost ws://localhost:1420; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'"
+    }
   },
   "bundle": {
     "active": true,
@@ -15,9 +33,9 @@
     "externalBin": [
       "binaries/f2s-engine"
     ],
-    "resources": [
-      "../../sibelius-runtime/template.plg"
-    ],
+    "resources": {
+      "../../sibelius-runtime/template.plg": "sibelius-runtime/template.plg"
+    },
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

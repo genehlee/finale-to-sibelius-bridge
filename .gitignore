@@ -8,3 +8,6 @@ __pycache__/
 node_modules/
 dist/
 target/
+/desktop-app/src-tauri/binaries/
+/desktop-app/src-tauri/icons/
+/core-engine/f2s-engine-*.spec

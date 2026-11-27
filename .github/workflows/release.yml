@@ -13,12 +13,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - platform: 'macos-latest'
-            args: '--target universal-apple-darwin'
-            target_triple: 'universal-apple-darwin'
+          - platform: 'macos-15'
+            args: '--target aarch64-apple-darwin'
+            target_triple: 'aarch64-apple-darwin'
+            ext: ''
+          - platform: 'macos-15-intel'
+            args: '--target x86_64-apple-darwin'
+            target_triple: 'x86_64-apple-darwin'
             ext: ''
           - platform: 'windows-latest'
-            args: ''
+            args: '--target x86_64-pc-windows-msvc'
             target_triple: 'x86_64-pc-windows-msvc'
             ext: '.exe'
 
@@ -35,9 +39,9 @@ jobs:
         working-directory: core-engine
         run: |
           pip install -e . pyinstaller
-          pyinstaller --onefile --name f2s-engine-${{ matrix.target_triple }}${{ matrix.ext }} src/cli.py
+          pyinstaller --onefile --paths src --name f2s-engine-${{ matrix.target_triple }} src/cli.py
           mkdir -p ../desktop-app/src-tauri/binaries
-          cp dist/f2s-engine-* ../desktop-app/src-tauri/binaries/
+          cp "dist/f2s-engine-${{ matrix.target_triple }}${{ matrix.ext }}" "../desktop-app/src-tauri/binaries/f2s-engine-${{ matrix.target_triple }}${{ matrix.ext }}"
 
       - name: Setup Node & Rust
         uses: actions/setup-node@v4
@@ -45,7 +49,7 @@ jobs:
           node-version: 20
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || 'x86_64-pc-windows-msvc' }}
+          targets: ${{ matrix.target_triple }}
 
       - name: Install Frontend Dependencies
         working-directory: desktop-app
