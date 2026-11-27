@@ -24,6 +24,7 @@ qa = [
 
 [project.scripts]
 f2s-engine = "cli:main"
+f2s-diff = "visual_diff:main"
 
 [tool.setuptools]
 py-modules = ["cli", "layout_extractor", "manuscript_compiler", "visual_diff"]
