@@ -1,0 +1,64 @@
+name: Build & Release Cross-Platform App
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  publish-tauri:
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: 'macos-latest'
+            args: '--target universal-apple-darwin'
+            target_triple: 'universal-apple-darwin'
+            ext: ''
+          - platform: 'windows-latest'
+            args: ''
+            target_triple: 'x86_64-pc-windows-msvc'
+            ext: '.exe'
+
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Build Python Engine Sidecar (PyInstaller)
+        working-directory: core-engine
+        run: |
+          pip install -e . pyinstaller
+          pyinstaller --onefile --name f2s-engine-${{ matrix.target_triple }}${{ matrix.ext }} src/cli.py
+          mkdir -p ../desktop-app/src-tauri/binaries
+          cp dist/f2s-engine-* ../desktop-app/src-tauri/binaries/
+
+      - name: Setup Node & Rust
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || 'x86_64-pc-windows-msvc' }}
+
+      - name: Install Frontend Dependencies
+        working-directory: desktop-app
+        run: npm ci
+
+      - name: Build Tauri App & Publish GitHub Release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: desktop-app
+          tagName: ${{ github.ref_name }}
+          releaseName: 'Finale2Sibelius ${{ github.ref_name }}'
+          releaseBody: 'Download the `.dmg` (macOS) or `.msi` (Windows) installer below.'
+          releaseDraft: true
+          args: ${{ matrix.args }}

@@ -1,0 +1,79 @@
+{
+    Initialize "() {
+        AddToPluginsMenu('Patch {{SCORE_NAME}} ({{PRESET_MODE}})', 'Run');
+    }"
+
+    Run "() {
+        if (Sibelius.ScoreCount = 0) {
+            Sibelius.MessageBox('Please open the imported .mxl score before running this patch.');
+            return False;
+        }
+
+        score = Sibelius.ActiveScore;
+        score.Redraw = False;
+
+        ApplyMeasureBreaks(score);
+        ApplyObjectOverrides(score);
+
+        score.Redraw = True;
+        Sibelius.MessageBox('Finale layout patch ({{PRESET_MODE}}) applied to {{SCORE_NAME}}.');
+    }"
+
+    ApplyMeasureBreaks "(score) {
+{{BREAK_RECORDS_BLOCK}}
+
+        if (breaks.Length = 0) {
+            return False;
+        }
+
+        sysStaff = score.SystemStaff;
+        for i = 1 to breaks.Length + 1 {
+            parts = SplitString(breaks[i], '|');
+            barNum = parts[0] + 0;
+            bType = parts[1];
+
+            if (barNum >= 1 and barNum <= sysStaff.BarCount) {
+                bar = sysStaff.NthBar(barNum);
+                if (bType = 'page') {
+                    bar.PageBreak = True;
+                } else {
+                    bar.SystemBreak = True;
+                }
+            }
+        }
+    }"
+
+    ApplyObjectOverrides "(score) {
+{{OVERRIDE_RECORDS_BLOCK}}
+
+        if (overrides.Length = 0) {
+            return False;
+        }
+
+        for i = 1 to overrides.Length + 1 {
+            parts = SplitString(overrides[i], '|');
+            barNum = parts[0] + 0;
+            staffIdx = parts[1] + 0;
+            targetBeat = parts[2] + 0.0;
+            objCat = parts[3];
+            matchText = parts[4];
+            dx = parts[5] + 0.0;
+            dy = parts[6] + 0.0;
+
+            if (staffIdx >= 1 and staffIdx <= score.StaffCount) {
+                staff = score.NthStaff(staffIdx);
+                if (barNum >= 1 and barNum <= staff.BarCount) {
+                    bar = staff.NthBar(barNum);
+                    for each obj in bar {
+                        if (obj.Type = 'Text' or obj.Type = 'SystemTextItem') {
+                            if (matchText = '' or obj.Text = matchText) {
+                                obj.Dx = obj.Dx + dx;
+                                obj.Dy = obj.Dy + dy;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }"
+}

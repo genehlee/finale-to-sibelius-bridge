@@ -1,0 +1,70 @@
+from enum import Enum
+from typing import List, Optional
+from pydantic import BaseModel, Field
+
+EVPU_PER_SPACE = 24.0
+
+
+def evpu_to_spaces(evpu: float, staff_scale_pct: float = 100.0) -> float:
+    scale_factor = staff_scale_pct / 100.0 if staff_scale_pct > 0 else 1.0
+    return round((evpu / EVPU_PER_SPACE) / scale_factor, 4)
+
+
+class PresetMode(str, Enum):
+    STRICT = "strict"
+    HYBRID = "hybrid"
+
+
+class BreakType(str, Enum):
+    NONE = "none"
+    SYSTEM = "system"
+    PAGE = "page"
+
+
+class ObjectCategory(str, Enum):
+    DYNAMIC = "dynamic"
+    TECHNIQUE_TEXT = "technique_text"
+    EXPRESSION_TEXT = "expression_text"
+    HAIRPIN = "hairpin"
+    SLUR = "slur"
+    CUSTOM_LINE = "custom_line"
+    TUPLET_BRACKET = "tuplet_bracket"
+    REHEARSAL_MARK = "rehearsal_mark"
+
+
+class PageGeometry(BaseModel):
+    page_width_mm: float = Field(default=210.0)
+    page_height_mm: float = Field(default=297.0)
+    staff_size_mm: float = Field(default=7.0)
+    top_margin_spaces: float = Field(default=6.0)
+    bottom_margin_spaces: float = Field(default=6.0)
+    left_margin_spaces: float = Field(default=5.0)
+    right_margin_spaces: float = Field(default=5.0)
+
+
+class MeasureBreakPatch(BaseModel):
+    measure_number: int = Field(..., ge=1)
+    break_type: BreakType = BreakType.NONE
+    lock_system: bool = False
+
+
+class ObjectOverridePatch(BaseModel):
+    measure_number: int = Field(..., ge=1)
+    staff_index: int = Field(..., ge=1)
+    voice_index: int = Field(default=1, ge=1, le=4)
+    beat_position: float = Field(..., ge=0.0)
+    category: ObjectCategory
+    text_match: Optional[str] = None
+    dx_spaces: float = 0.0
+    dy_spaces: float = 0.0
+    is_custom_override: bool = False
+
+
+class PatchManifest(BaseModel):
+    schema_version: str = "1.0.0"
+    source_filename: str
+    preset_mode: PresetMode = PresetMode.HYBRID
+    page_geometry: PageGeometry = Field(default_factory=PageGeometry)
+    measure_breaks: List[MeasureBreakPatch] = Field(default_factory=list)
+    object_overrides: List[ObjectOverridePatch] = Field(default_factory=list)
+    warnings: List[str] = Field(default_factory=list)
