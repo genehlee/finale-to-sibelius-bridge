@@ -1,6 +1,6 @@
 {
     Initialize "() {
-        AddToPluginsMenu('Patch {{SCORE_NAME}} ({{PRESET_MODE}})', 'Run');
+        AddToPluginsMenu('Patch ' & {{SCORE_NAME_EXPR}} & ' (' & {{PRESET_MODE_EXPR}} & ')', 'Run');
     }"
 
     Run "() {
@@ -12,68 +12,233 @@
         score = Sibelius.ActiveScore;
         score.Redraw = False;
 
+        ApplyPageGeometry(score);
         ApplyMeasureBreaks(score);
         ApplyObjectOverrides(score);
 
         score.Redraw = True;
-        Sibelius.MessageBox('Finale layout patch ({{PRESET_MODE}}) applied to {{SCORE_NAME}}.');
+        Sibelius.MessageBox('Finale layout patch (' & {{PRESET_MODE_EXPR}} & ') applied to ' & {{SCORE_NAME_EXPR}} & '.');
+        return True;
+    }"
+
+    ApplyPageGeometry "(score) {
+        setup = score.DocumentSetup;
+        setup.Units = DocumentSetupUnitsmm;
+        pageWidthMm = {{PAGE_WIDTH_MM}};
+        pageHeightMm = {{PAGE_HEIGHT_MM}};
+        staffSizeMm = {{STAFF_SIZE_MM}};
+        topMarginMm = {{TOP_MARGIN_MM}};
+        bottomMarginMm = {{BOTTOM_MARGIN_MM}};
+        leftMarginMm = {{LEFT_MARGIN_MM}};
+        rightMarginMm = {{RIGHT_MARGIN_MM}};
+
+        if (pageWidthMm > 0) {
+            setup.PageWidth = pageWidthMm;
+        }
+        if (pageHeightMm > 0) {
+            setup.PageHeight = pageHeightMm;
+        }
+        if (staffSizeMm > 0) {
+            setup.StaffSize = staffSizeMm;
+        }
+
+        setup.MarginType = PageMarginsSame;
+        if (topMarginMm >= 0) {
+            setup.PageTopMargin = topMarginMm;
+        }
+        if (bottomMarginMm >= 0) {
+            setup.PageBottomMargin = bottomMarginMm;
+        }
+        if (leftMarginMm >= 0) {
+            setup.PageLeftMargin = leftMarginMm;
+        }
+        if (rightMarginMm >= 0) {
+            setup.PageRightMargin = rightMarginMm;
+        }
+        return True;
     }"
 
     ApplyMeasureBreaks "(score) {
 {{BREAK_RECORDS_BLOCK}}
 
-        if (breaks.Length = 0) {
+        if (breakBars.Length = 0) {
             return False;
         }
 
         sysStaff = score.SystemStaff;
-        for i = 1 to breaks.Length + 1 {
-            parts = SplitString(breaks[i], '|');
-            barNum = parts[0] + 0;
-            bType = parts[1];
+        for i = 0 to breakBars.Length {
+            barNum = breakBars[i];
+            bType = breakTypes[i];
+            lockSys = breakLocks[i];
 
             if (barNum >= 1 and barNum <= sysStaff.BarCount) {
                 bar = sysStaff.NthBar(barNum);
                 if (bType = 'page') {
-                    bar.PageBreak = True;
+                    bar.BreakType = EndOfPage;
                 } else {
-                    bar.SystemBreak = True;
+                    if (lockSys = True) {
+                        bar.BreakType = EndOfSystem;
+                    } else {
+                        bar.BreakType = EndOfSystemOrPage;
+                    }
                 }
             }
         }
+        return True;
     }"
 
     ApplyObjectOverrides "(score) {
 {{OVERRIDE_RECORDS_BLOCK}}
 
-        if (overrides.Length = 0) {
+        if (ovBars.Length = 0) {
             return False;
         }
 
-        for i = 1 to overrides.Length + 1 {
-            parts = SplitString(overrides[i], '|');
-            barNum = parts[0] + 0;
-            staffIdx = parts[1] + 0;
-            targetBeat = parts[2] + 0.0;
-            objCat = parts[3];
-            matchText = parts[4];
-            dx = parts[5] + 0.0;
-            dy = parts[6] + 0.0;
+        strictMode = {{STRICT_MODE_BOOL}};
+        sysStaff = score.SystemStaff;
 
-            if (staffIdx >= 1 and staffIdx <= score.StaffCount) {
+        for i = 0 to ovBars.Length {
+            barNum = ovBars[i];
+            staffIdx = ovStaves[i];
+            voiceNum = ovVoices[i];
+            targetPos = ovPositions[i];
+            objCat = ovCategories[i];
+            matchText = ovTexts[i];
+            dxSu = ovDxSu[i];
+            dySu = ovDySu[i];
+
+            applied = False;
+
+            if (objCat = 'rehearsal_mark') {
+                if (barNum >= 1 and barNum <= sysStaff.BarCount) {
+                    sysBar = sysStaff.NthBar(barNum);
+                    applied = ApplyOverrideInBar(sysBar, voiceNum, targetPos, objCat, matchText, dxSu, dySu, strictMode);
+                }
+            }
+
+            if (applied = False and staffIdx >= 1 and staffIdx <= score.StaffCount) {
                 staff = score.NthStaff(staffIdx);
                 if (barNum >= 1 and barNum <= staff.BarCount) {
                     bar = staff.NthBar(barNum);
-                    for each obj in bar {
-                        if (obj.Type = 'Text' or obj.Type = 'SystemTextItem') {
-                            if (matchText = '' or obj.Text = matchText) {
-                                obj.Dx = obj.Dx + dx;
-                                obj.Dy = obj.Dy + dy;
-                            }
-                        }
+                    applied = ApplyOverrideInBar(bar, voiceNum, targetPos, objCat, matchText, dxSu, dySu, strictMode);
+                }
+            }
+
+            if (applied = False and (objCat = 'expression_text' or objCat = 'technique_text' or objCat = 'dynamic')) {
+                if (barNum >= 1 and barNum <= sysStaff.BarCount) {
+                    sysBar = sysStaff.NthBar(barNum);
+                    applied = ApplyOverrideInBar(sysBar, voiceNum, targetPos, objCat, matchText, dxSu, dySu, strictMode);
+                }
+            }
+        }
+        return True;
+    }"
+
+    ApplyOverrideInBar "(bar, voiceNum, targetPos, objCat, matchText, dxSu, dySu, strictMode) {
+        bestObj = null;
+        bestScore = 999999;
+
+        for each obj in bar {
+            if (MatchesCategory(obj, objCat) and MatchesVoice(obj, voiceNum) and MatchesText(obj, objCat, matchText)) {
+                posDiff = AbsDiff(obj.Position, targetPos);
+                if (posDiff <= 16) {
+                    candScore = posDiff * 10;
+                    if (MatchesStyleHint(obj, objCat) = False) {
+                        candScore = candScore + 5;
+                    }
+                    if (candScore < bestScore) {
+                        bestScore = candScore;
+                        bestObj = obj;
                     }
                 }
             }
         }
+
+        if (bestObj != null) {
+            bestObj.Dx = bestObj.Dx + dxSu;
+            bestObj.Dy = bestObj.Dy + dySu;
+            if (strictMode = True) {
+                bestObj.UsesMagneticLayout = SuppressDodge;
+            }
+            return True;
+        }
+        return False;
+    }"
+
+    MatchesCategory "(obj, objCat) {
+        t = obj.Type;
+        if (objCat = 'dynamic' or objCat = 'technique_text' or objCat = 'expression_text') {
+            return (t = 'Text' or t = 'SystemTextItem');
+        }
+        if (objCat = 'rehearsal_mark') {
+            return (t = 'RehearsalMark' or t = 'SystemTextItem' or t = 'Text');
+        }
+        if (objCat = 'hairpin') {
+            return (t = 'CrescendoLine' or t = 'DiminuendoLine');
+        }
+        if (objCat = 'slur') {
+            return (t = 'Slur');
+        }
+        if (objCat = 'custom_line') {
+            return (obj.IsALine and t != 'Slur' and t != 'CrescendoLine' and t != 'DiminuendoLine');
+        }
+        if (objCat = 'tuplet_bracket') {
+            return (t = 'Tuplet');
+        }
+        return False;
+    }"
+
+    MatchesVoice "(obj, voiceNum) {
+        if (voiceNum <= 0 or obj.VoiceNumber = 0 or obj.VoiceNumber = voiceNum) {
+            return True;
+        }
+        return obj.GetIsInVoice(voiceNum);
+    }"
+
+    MatchesText "(obj, objCat, matchText) {
+        if (matchText = '') {
+            return True;
+        }
+        t = obj.Type;
+        if (t = 'RehearsalMark') {
+            return (obj.MarkAsText = matchText);
+        }
+        if (t = 'Text' or t = 'SystemTextItem') {
+            return (obj.Text = matchText);
+        }
+        return True;
+    }"
+
+    MatchesStyleHint "(obj, objCat) {
+        t = obj.Type;
+        if (objCat = 'rehearsal_mark') {
+            return (t = 'RehearsalMark');
+        }
+        if (t != 'Text' and t != 'SystemTextItem') {
+            return True;
+        }
+        sid = obj.StyleId;
+        if (objCat = 'technique_text') {
+            return HasPrefix(sid, 'text.staff.technique');
+        }
+        if (objCat = 'expression_text' or objCat = 'dynamic') {
+            return HasPrefix(sid, 'text.staff.expression');
+        }
+        return True;
+    }"
+
+    HasPrefix "(textVal, prefixVal) {
+        pLen = Length(prefixVal);
+        if (Length(textVal) < pLen) {
+            return False;
+        }
+        return (Substring(textVal, 0, pLen) = prefixVal);
+    }"
+
+    AbsDiff "(a, b) {
+        if (a >= b) {
+            return a - b;
+        }
+        return b - a;
     }"
 }
