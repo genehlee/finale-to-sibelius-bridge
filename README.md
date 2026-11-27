@@ -1,44 +1,57 @@
-# Finale (.musx) → Sibelius Bridge
+# Finale to Sibelius Bridge
 
-Finale2Sibelius converts Finale `.musx` scores into compressed MusicXML (`.mxl`) and a score-specific Sibelius layout plug-in (`.plg`). You need Sibelius to import the score and apply the patch, but you do not need Finale for conversion.
+Convert Finale (`.musx`) scores to Sibelius without Finale installed.
 
-## Quick start for musicians
+The app turns your `.musx` score into two things:
+- A MusicXML file (`.mxl`) that Sibelius can open
+- A matching Sibelius plug-in that restores page setup, system/page breaks, and supported layout positions
 
-1. Open [GitHub Releases](https://github.com/genehlee/finale-to-sibelius-bridge/releases). Under **Finale2Sibelius v0.1.0 → Assets**, download and run the `.msi` installer on Windows (x64), or open the `.dmg` for your Mac (Apple silicon or Intel) and drag the app into Applications. If the release is not listed, the installers are not public yet: the [release workflow](.github/workflows/release.yml) creates a draft that a maintainer must publish.
-2. Launch Finale2Sibelius and drag one or more `.musx` files (or a folder containing them) into the window. Keep **Hybrid** for a first pass. Click **Convert & Install Sibelius Patch** for one score, or **Convert N Scores Sequentially** for a batch.
-3. Find the `.mxl`, `Patch_<score>.plg`, and manifest in `FinaleBridge_Output` next to the source score. The app also copies the plug-in into your Sibelius user plug-ins folder. If Sibelius was already running and the new plug-in is missing from the menu, restart Sibelius.
-4. Open the generated `.mxl` in Sibelius, then choose **Home > Plug-ins > FinaleBridge > Patch <score> (hybrid)** (or the matching `strict` patch). The patch acts on the **active score**, so check that the right score is open. Review the result and save it as a `.sib` file. For batches, open and patch each score manually.
+## How to use it
 
-## CLI usage
+1. **Download and install:** Go to [Releases](https://github.com/genehlee/finale-to-sibelius-bridge/releases) and download the installer for Windows (`.msi`) or Mac (`.dmg`).
+2. **Convert your score:** Open **Finale2Sibelius** and drop your `.musx` file(s) or a folder into the window. Leave **Layout Preset** on **Hybrid** for most scores, then click **Convert & Install Sibelius Patch**.
+3. **Open in Sibelius:**
+   - For a single score, Sibelius opens the `.mxl` automatically if **Open generated `.mxl` in Sibelius** is checked. Otherwise, open the `.mxl` file from the `FinaleBridge_Output` folder created next to your `.musx` file.
+   - If Sibelius was already open before you converted the score, restart Sibelius so it picks up the new plug-in.
+4. **Apply the layout patch:** With that score open in Sibelius, go to **Home > Plug-ins > FinaleBridge** and choose **Patch `<score>` (hybrid)** (or `(strict)`). Check the score, make any final adjustments, and save it as a `.sib` file.
 
-From the repository root, after activating the Python environment set up below:
+> **Hybrid vs. Strict:** **Hybrid** keeps breaks and custom text positions while letting Sibelius handle collisions. **Strict Finale Match** locks every supported Finale position and disables Magnetic Layout on those items.
+
+## Good to know
+
+- The result is a close starting point, not an exact copy—always proofread before printing.
+- Custom or microtonal key signatures fall back to C major, and unattached Finale items are skipped. The app lists any affected measures in its log.
+- For multiple scores, convert them together as a batch, then open each `.mxl` file in Sibelius and run its matching patch.
+
+---
+
+<details>
+<summary>For developers &amp; CLI users</summary>
+
+### CLI usage
+
+After setting up the Python environment below, run from the repository root:
 
 ```sh
 f2s-engine "My Score.musx" --out-dir "out" --plg-out "out/Patch_My Score.plg" --template "sibelius-runtime/template.plg" --preset hybrid
 ```
 
-- `--out-dir` is where the `.mxl` and `<score>_manifest.json` go. `--plg-out` is the full filename for the generated `.plg`; `--template` points to the runtime template. All three are required.
-- `--preset hybrid` (the default) keeps supported breaks and manual offsets while leaving Sibelius Magnetic Layout on. `--preset strict` compiles all extracted overrides and suppresses Magnetic Layout on matched objects.
-- The CLI generates the plug-in but does not install it. Copy the `.plg` to `%APPDATA%\Avid\Sibelius\Plugins\FinaleBridge\` on Windows or `~/Library/Application Support/Avid/Sibelius/Plugins/FinaleBridge/` on macOS. Create the folder if needed, then follow the Sibelius steps above.
+- `--preset` accepts `hybrid` (default) or `strict`.
+- Copy the generated `.plg` into `%APPDATA%\Avid\Sibelius\Plugins\FinaleBridge\` (Windows) or `~/Library/Application Support/Avid/Sibelius/Plugins/FinaleBridge/` (macOS), then open the `.mxl` in Sibelius and run the plug-in.
 
-To compare a reference PDF exported from Finale with a PDF exported from Sibelius **after** applying the patch, install the `qa` extra and run:
+To compare a Finale reference PDF against a patched Sibelius PDF (`qa` extra required):
 
 ```sh
 f2s-diff --finale "Finale.pdf" --sibelius "Sibelius.pdf" --report "out/layout-diff.html"
 ```
 
-The self-contained HTML report shows page-by-page similarity (SSIM) and highlights changed regions. Exit codes are `0` for a pass, `1` for layout divergence, and `2` for a usage or input error.
+Exit codes: `0` pass, `1` layout divergence, `2` usage/input error.
 
-## Supported layout features and known normalizations
+### Local development and testing
 
-- The patch restores system and page breaks, sets page dimensions, margins, and staff size, and converts supported manual object offsets from Finale EVPUs to Sibelius staff spaces (24 EVPUs per staff space at 100% scale). Offsets are applied only to objects the plug-in can match after MusicXML import.
-- Custom or microtonal key signatures fall back to C major. Warnings identify affected measures; review their pitches in Sibelius. Orphan entries not placed in any measure frame are omitted and reported. Check the conversion warnings in the desktop app or the manifest; the result is not a pixel-for-pixel copy.
+Requires Python 3.12+.
 
-## Local development and testing
-
-Use Python 3.12 (the CI version; the engine requires 3.12+). Starting from the repository root, choose your platform:
-
-**Windows (Git Bash)** — with the Windows Python launcher installed:
+**Windows (Git Bash):**
 
 ```bash
 cd core-engine
@@ -54,16 +67,16 @@ python3.12 -m venv .venv
 source .venv/bin/activate
 ```
 
-With the environment active, run from `core-engine/` on either platform:
+Install dependencies and run tests from `core-engine/`:
 
 ```sh
 python -m pip install -e ".[dev,qa]"
 python -m pytest
 ```
 
-For desktop development, also install Node.js 22.12 or newer and stable Rust. On Windows, use the x64 MSVC Rust toolchain, Visual Studio Build Tools with **Desktop development with C++**, and WebView2. On macOS, install Xcode Command Line Tools (`xcode-select --install`) and use Python and Rust that match your Mac’s architecture.
+For the desktop app, install Node.js 22.12+ and stable Rust (Windows: x64 MSVC toolchain, Visual Studio Build Tools with **Desktop development with C++**, and WebView2; macOS: `xcode-select --install` with matching architecture).
 
-Tauri expects a target-named PyInstaller sidecar under `desktop-app/src-tauri/binaries/`. Build it from `core-engine/` in the active Python environment before launching Tauri:
+Build the PyInstaller sidecar from `core-engine/` before launching Tauri:
 
 **Windows x64 (Git Bash):**
 
@@ -84,13 +97,14 @@ mkdir -p ../desktop-app/src-tauri/binaries
 cp "dist/f2s-engine-$target" ../desktop-app/src-tauri/binaries/
 ```
 
-Then, from `core-engine/` on either platform:
+Then run from `desktop-app/`:
 
 ```sh
-cd ../desktop-app
 npm ci
 npm run typecheck
 npm run tauri dev
 ```
 
-Rebuild and copy the sidecar after editing the Python engine. The `sibelius-runtime/` directory contains the plug-in template; `.github/workflows/release.yml` builds and packages the Windows and macOS installers on `v*` tags.
+Rebuild and copy the sidecar whenever the Python engine changes. `.github/workflows/release.yml` packages Windows and macOS installers on `v*` tags.
+
+</details>
