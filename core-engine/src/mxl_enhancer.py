@@ -22,6 +22,12 @@ from finale_file_parser.export.musicxml import prints_as_words
 from lxml import etree
 
 from instrument_data import instrument_info
+from notation_extras import (
+    apply_chord_symbols,
+    apply_cross_staff,
+    apply_pickup_measures,
+    apply_repeat_jumps_and_symbols,
+)
 
 _EDU_PER_QUARTER = 1024
 _MAX_SCALED_DIVISIONS = 100_000
@@ -1187,10 +1193,11 @@ def _measure_cursor_offset(meas_el: etree._Element) -> int:
     return max(0, cursor)
 
 
-def _merge_brace_grand_staves(root: etree._Element, doc: EnigmaDocument) -> None:
+def _merge_brace_grand_staves(root: etree._Element, doc: EnigmaDocument) -> Dict[int, Tuple[str, int]]:
+    merged_staff_map: Dict[int, Tuple[str, int]] = {}
     part_list = root.find("part-list")
     if part_list is None:
-        return
+        return merged_staff_map
 
     parts_by_id = {p.attrib["id"]: p for p in root.findall("part")}
     part_ids_order = [p.attrib["id"] for p in root.findall("part")]
@@ -1370,6 +1377,10 @@ def _merge_brace_grand_staves(root: etree._Element, doc: EnigmaDocument) -> None
 
         for mp in member_parts[1:]:
             root.remove(mp)
+        for local_idx, enigma_staff in enumerate(group.staves, start=1):
+            merged_staff_map[enigma_staff] = (primary_id, local_idx)
+
+    return merged_staff_map
 
 
 def _enhance_metronomes(root: etree._Element, doc: EnigmaDocument) -> None:
@@ -1490,4 +1501,8 @@ def enhance_musicxml_tree(
     _apply_tuplet_notations(doc, locations, note_by_part_entry)
     _enhance_part_names(root, doc)
     _enhance_metronomes(root, doc)
-    _merge_brace_grand_staves(root, doc)
+    apply_repeat_jumps_and_symbols(root, doc)
+    merged_staff_map = _merge_brace_grand_staves(root, doc)
+    apply_cross_staff(root, doc, note_by_part_entry, merged_staff_map)
+    apply_chord_symbols(root, doc, merged_staff_map)
+    apply_pickup_measures(root)

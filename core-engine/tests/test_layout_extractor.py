@@ -658,6 +658,152 @@ def test_export_preserves_arpeggiate_mordent_octave_clef_and_enharmonic_respelli
     assert any("unmapped glyph IDs" in w for w in manifest.warnings)
 
 
+def test_export_preserves_voice2_pickup_measure_and_repeat_jumps(tmp_path: Path) -> None:
+    def change(root: ET.Element) -> None:
+        others = root.find("./others")
+        entries = root.find("./entries")
+
+        # Measure 1 becomes a 1-quarter pickup measure (only entry 1)
+        fs1 = root.find("./others/frameSpec[@cmper='1']")
+        fs1.find("endEntry").text = "1"
+        e1 = root.find("./entries/entry[@entnum='1']")
+        e1.attrib["next"] = "0"
+        for num in ("2", "3", "4"):
+            el = root.find(f"./entries/entry[@entnum='{num}']")
+            entries.remove(el)
+        for ss in list(others.findall("smartShape")):
+            others.remove(ss)
+
+        # Measure 2: controller on entry 5 (with entry 6 in v2, and entry 7 back in v1)
+        e5 = root.find("./entries/entry[@entnum='5']")
+        ET.SubElement(e5, "controller")
+        e5.find("dura").text = "2048"
+        e5.remove(e5.find("tupletStart"))
+        e6 = root.find("./entries/entry[@entnum='6']")
+        ET.SubElement(e6, "v2")
+        e6.find("dura").text = "2048"
+        e7 = root.find("./entries/entry[@entnum='7']")
+        e7.find("dura").text = "2048"
+        for td in list(root.findall("./details/tupletDef")):
+            root.find("./details").remove(td)
+
+        # Repeat jumps: % segno on m1, To Coda on m2, D.S. al Coda on m3
+        for cmper, txt in [("1", "%"), ("2", "To Coda"), ("3", "D.S. al Coda")]:
+            tr = ET.SubElement(others, "textRepeatText", cmper=cmper)
+            ET.SubElement(tr, "rptText").text = txt
+        for meas, rep, act in [("1", "1", "noJump"), ("2", "2", "jumpToMark"), ("3", "3", "jumpToMark")]:
+            ta = ET.SubElement(others, "textRepeatAssign", cmper=meas, inci="0")
+            ET.SubElement(ta, "repnum").text = rep
+            ET.SubElement(ta, "action").text = act
+
+    score = _convert_notation_fixture(tmp_path, change)
+    m1 = score.find("./part/measure[@number='1']")
+    assert m1.get("implicit") == "yes"
+    assert m1.find("direction/direction-type/segno") is not None
+    assert m1.find("direction/sound").get("segno") == "segno"
+
+    m2 = score.find("./part/measure[@number='2']")
+    assert m2.find("backup/duration") is not None
+    v1_notes = [n for n in m2.findall("note") if n.findtext("voice") == "1"]
+    v2_notes = [n for n in m2.findall("note") if n.findtext("voice") == "2"]
+    assert [n.findtext("pitch/step") for n in v1_notes] == ["G", "B"]
+    assert [n.findtext("pitch/step") for n in v2_notes] == ["A"]
+    to_coda = next(d for d in m2.findall("direction") if d.findtext("direction-type/words") == "To Coda")
+    assert to_coda.find("sound").get("tocoda") == "coda"
+
+    m3 = score.find("./part/measure[@number='3']")
+    ds = next(d for d in m3.findall("direction") if d.findtext("direction-type/words") == "D.S. al Coda")
+    assert ds.find("sound").get("dalsegno") == "segno"
+
+
+def test_export_preserves_cross_staff_and_chord_symbols(tmp_path: Path) -> None:
+    def change(root: ET.Element) -> None:
+        others = root.find("./others")
+        details = root.find("./details")
+        entries = root.find("./entries")
+        texts = root.find("./texts")
+
+        s2 = ET.SubElement(others, "staffSpec", cmper="2")
+        ET.SubElement(s2, "defaultClef").text = "3"
+        iu2 = ET.SubElement(others, "instUsed", cmper="0", inci="1")
+        ET.SubElement(iu2, "inst").text = "2"
+
+        clef_opts = ET.SubElement(root.find("./options"), "clefOptions")
+        for ch, adj in [(38, -10), (38, -10), (38, -10), (63, 2)]:
+            cd = ET.SubElement(clef_opts, "clefDef")
+            ET.SubElement(cd, "clefChar").text = str(ch)
+            ET.SubElement(cd, "adjust").text = str(adj)
+
+        tb = ET.SubElement(others, "textBlock", cmper="94")
+        ET.SubElement(tb, "textID").text = "94"
+        bt = ET.SubElement(texts, "blockText", number="94")
+        bt.text = "^fontid(9)Piano"
+
+        sg = ET.SubElement(details, "staffGroup", cmper1="0", cmper2="1")
+        ET.SubElement(sg, "startInst").text = "1"
+        ET.SubElement(sg, "endInst").text = "2"
+        ET.SubElement(sg, "startMeas").text = "1"
+        ET.SubElement(sg, "endMeas").text = "32767"
+        ET.SubElement(sg, "fullID").text = "94"
+        ET.SubElement(ET.SubElement(sg, "bracket"), "id").text = "3"
+
+        fr = ET.SubElement(others, "frameSpec", cmper="10", inci="0")
+        ET.SubElement(fr, "startEntry").text = "20"
+        ET.SubElement(fr, "endEntry").text = "20"
+        gf = ET.SubElement(details, "gfhold", cmper1="2", cmper2="1")
+        ET.SubElement(gf, "clefID").text = "3"
+        ET.SubElement(gf, "frame1").text = "10"
+
+        e20 = ET.SubElement(entries, "entry", entnum="20", prev="0", next="0")
+        ET.SubElement(e20, "dura").text = "4096"
+        ET.SubElement(e20, "numNotes").text = "1"
+        ET.SubElement(e20, "isValid")
+        ET.SubElement(e20, "isNote")
+        n = ET.SubElement(e20, "note", id="1")
+        ET.SubElement(n, "harmLev").text = "-7"
+        ET.SubElement(n, "harmAlt").text = "0"
+
+        # Cross-staff note 2 (entnum=2 on staff 1) moved to staff 2
+        e2 = root.find("./entries/entry[@entnum='2']")
+        ET.SubElement(e2, "crossStaff")
+        ET.SubElement(e2.find("note"), "crossStaff")
+        cs = ET.SubElement(details, "crossStaff", entnum="2", inci="0")
+        ET.SubElement(cs, "noteID").text = "1"
+        ET.SubElement(cs, "instrument").text = "2"
+
+        # Chord symbol Dm7/G at beat 2 (horzEdu=1024) on staff 1, measure 1
+        for idx, ch_code in enumerate([109, 55]):  # "m7"
+            csuf = ET.SubElement(others, "chordSuffix", cmper="12", inci=str(idx))
+            ET.SubElement(csuf, "suffix").text = str(ch_code)
+        cplay = ET.SubElement(others, "chordSuffixPlay", cmper="12", inci="0")
+        for idx, semi in enumerate([3, 7, 10]):
+            ET.SubElement(cplay, f"semi{idx}").text = str(semi)
+        ca = ET.SubElement(details, "chordAssign", cmper1="1", cmper2="1", inci="0")
+        ET.SubElement(ca, "suffix").text = "12"
+        ET.SubElement(ca, "rootScaleNum").text = "1"
+        ET.SubElement(ca, "rootAlter").text = "0"
+        ET.SubElement(ca, "showRoot")
+        ET.SubElement(ca, "showSuffix")
+        ET.SubElement(ca, "bassScaleNum").text = "4"
+        ET.SubElement(ca, "bassAlter").text = "0"
+        ET.SubElement(ca, "showAltBass")
+        ET.SubElement(ca, "horzEdu").text = "1024"
+
+    score = _convert_notation_fixture(tmp_path, change)
+    m1 = score.find("./part/measure[@number='1']")
+    rh_notes = [n for n in m1.findall("note") if n.findtext("voice") == "1"]
+    assert [n.findtext("staff") for n in rh_notes] == ["1", "2", "1", "1"]
+
+    harmony = m1.find("harmony")
+    assert harmony is not None
+    assert harmony.findtext("root/root-step") == "D"
+    assert harmony.findtext("kind") == "minor-seventh"
+    assert harmony.find("kind").get("text") == "m7"
+    assert harmony.findtext("bass/bass-step") == "G"
+    assert harmony.findtext("offset") == m1.findtext("attributes/divisions")
+    assert harmony.findtext("staff") == "1"
+
+
 @pytest.mark.parametrize("field", ["measure_number", "staff_index", "voice_index"])
 def test_manifest_rejects_invalid_object_indices(field: str) -> None:
     doc = parse_enigma(SAMPLE_ENIGMA_XML.encode("utf-8"))

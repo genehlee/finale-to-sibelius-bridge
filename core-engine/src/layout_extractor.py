@@ -1,5 +1,6 @@
 import argparse
 import json
+import math
 import re
 import sys
 import zipfile
@@ -35,6 +36,7 @@ from finale_file_parser.enigma.pitch import (
 from lxml import etree
 
 from mxl_enhancer import enhance_musicxml_tree
+from notation_extras import compute_entry_beat_offsets_with_v2, split_voice2_document
 from finale_file_parser.enigma.models import CorruptScoreError
 from finale_file_parser.enigma.text import plain_text
 from finale_file_parser.enigma.to_ir import RESERVED_STAFF, build_score
@@ -443,22 +445,7 @@ def _extract_measure_breaks(
 
 
 def _entry_beat_offsets(doc: EnigmaDocument) -> Dict[Tuple[int, int, int, int], float]:
-    locations = locate_entries(doc)
-    chain = entry_chain(doc)
-    sounded = sounded_durations(chain, tuplets_by_entry(doc))
-
-    by_cell_layer: Dict[Tuple[int, int, int], List[int]] = defaultdict(list)
-    for entnum in chain.order:
-        for loc in locations.get(entnum, ()):
-            by_cell_layer[(loc.staff, loc.measure, loc.layer)].append(entnum)
-
-    offsets: Dict[Tuple[int, int, int, int], float] = {}
-    for (staff, measure, layer), entnums in by_cell_layer.items():
-        elapsed_edu = 0.0
-        for entnum in entnums:
-            offsets[(entnum, staff, measure, layer)] = round(elapsed_edu / EDU_PER_QUARTER, 4)
-            elapsed_edu += float(sounded[entnum])
-    return offsets
+    return compute_entry_beat_offsets_with_v2(doc)
 
 
 def _expression_texts(doc: EnigmaDocument) -> Dict[int, _ExprTextInfo]:
@@ -1395,6 +1382,200 @@ def _recompute_grace_and_principal_beams(
                     grace_el.set("slash", "yes")
 
 
+def _sanitize_positioned_rests_for_export(
+    doc: EnigmaDocument, rests: dict[int, Note]
+) -> EnigmaDocument:
+    if not rests:
+        return doc
+    entries = []
+    for record in doc.entries.records:
+        if field_int(record.attrs.get("entnum")) in rests:
+            fields = dict(record.fields)
+            fields.pop("note")
+            fields["numNotes"] = "0"
+            record = replace(record, fields=fields)
+        entries.append(record)
+    return EnigmaDocument(
+        version=doc.version,
+        header=doc.header,
+        mappings=doc.mappings,
+        options=doc.options,
+        others=doc.others,
+        details=doc.details,
+        entries=EntriesPool(tuple(entries)),
+        texts=doc.texts,
+    )
+
+
+def _postprocess_event_notes(
+    entnum: int,
+    key_raw: int,
+    notes: List[etree._Element],
+    records: Dict[int, Record],
+    rests: dict[int, Note],
+    transposition: StaffTransposition,
+    entry_sizes: Dict[int, int],
+) -> None:
+    entry_rec = records[entnum]
+    if _record_flag(entry_rec, "ignore"):
+        for note_el in notes:
+            note_el.set("print-object", "no")
+    if entnum in entry_sizes:
+        for note_el in notes:
+            _apply_entry_size(note_el, entry_sizes[entnum])
+    if _record_flag(entry_rec, "upStem"):
+        for note_el in notes:
+            _insert_note_stem(note_el, "up")
+    elif _record_flag(entry_rec, "downStem"):
+        for note_el in notes:
+            _insert_note_stem(note_el, "down")
+    if entnum in rests:
+        position = spell_note(rests[entnum], decode_key(key_raw), transposition).written
+        rest = notes[0].find("rest")
+        etree.SubElement(rest, "display-step").text = position.letter
+        etree.SubElement(rest, "display-octave").text = str(position.octave)
+    else:
+        raw_notes = _note_records_for_entry(entry_rec)
+        parsed_notes = read_entry(entry_rec).notes
+        if len(notes) > 1:
+            for note_el, source in zip(notes, parsed_notes, strict=True):
+                _restore_note_ties(note_el, source)
+        for idx, note_el in enumerate(notes):
+            note_rec = raw_notes[idx] if idx < len(raw_notes) else None
+            if note_rec is not None and _record_flag(note_rec, "showAcci"):
+                alter_text = note_el.findtext("pitch/alter")
+                alter = int(alter_text) if alter_text is not None else 0
+                _insert_accidental(note_el, alter, note_rec)
+
+
+def _measure_cursor_divs(meas_el: etree._Element) -> int:
+    cursor = 0
+    for child in meas_el:
+        if child.tag == "note" and child.find("chord") is None:
+            cursor += field_int(child.findtext("duration")) or 0
+        elif child.tag == "forward":
+            cursor += field_int(child.findtext("duration")) or 0
+        elif child.tag == "backup":
+            cursor -= field_int(child.findtext("duration")) or 0
+    return max(0, cursor)
+
+
+def _splice_voice2_segments(
+    tree: etree._ElementTree,
+    doc: EnigmaDocument,
+    v2_doc: EnigmaDocument,
+    v2_segments: List[object],
+    records: Dict[int, Record],
+    rests: dict[int, Note],
+    transpositions: Dict[str, StaffTransposition],
+    entry_sizes: Dict[int, int],
+    locations: Dict[int, Tuple[EntryLocation, ...]],
+    slash_flagged_grace: bool,
+    note_by_part_entry: Dict[Tuple[str, int], Tuple[int, etree._Element]],
+    note_order: int,
+) -> int:
+    v2_xml = to_musicxml(build_score(_sanitize_positioned_rests_for_export(v2_doc, rests)))
+    v2_tree = etree.parse(BytesIO(v2_xml), etree.XMLParser(resolve_entities=False, no_network=True))
+
+    part_map = {p.attrib["id"]: p for p in tree.findall("part")}
+    v2_part_map = {p.attrib["id"]: p for p in v2_tree.findall("part")}
+
+    for seg in v2_segments:
+        pid = f"P{seg.staff}"
+        v1_part = part_map.get(pid)
+        v2_part = v2_part_map.get(pid)
+        if v1_part is None or v2_part is None:
+            continue
+        v1_meas = v1_part.find(f"measure[@number='{seg.measure}']")
+        v2_meas = v2_part.find(f"measure[@number='{seg.synthetic_measure}']")
+        if v1_meas is None or v2_meas is None:
+            continue
+
+        v1_div_el = v1_part.find("measure/attributes/divisions")
+        v1_divs = field_int(v1_div_el.text) if v1_div_el is not None else 1
+        v1_divs = v1_divs or 1
+        v2_divs = field_int(v2_part.findtext("measure/attributes/divisions")) or 1
+        start_denom = Fraction(seg.start_edu, EDU_PER_QUARTER).denominator if seg.start_edu > 0 else 1
+        unified = math.lcm(v1_divs, v2_divs, start_denom)
+
+        if unified > v1_divs and v1_div_el is not None:
+            factor1 = unified // v1_divs
+            v1_div_el.text = str(unified)
+            for d_el in v1_part.findall(".//duration"):
+                if d_el.text:
+                    d_el.text = str(int(d_el.text) * factor1)
+            v1_divs = unified
+
+        factor2 = unified // v2_divs
+        if factor2 > 1:
+            for d_el in v2_meas.findall(".//duration"):
+                if d_el.text:
+                    d_el.text = str(int(d_el.text) * factor2)
+
+        v2_events: List[List[etree._Element]] = []
+        for note in v2_meas.findall("note"):
+            if note.find("chord") is None:
+                v2_events.append([])
+            v2_events[-1].append(note)
+
+        seg_entries: List[Tuple[int, EntryLocation]] = []
+        for entnum in seg.entnums:
+            loc = next(
+                (l for l in locations.get(entnum, ()) if l.staff == seg.staff and l.measure == seg.measure),
+                None,
+            )
+            if loc is not None:
+                seg_entries.append((entnum, loc))
+
+        if len(seg_entries) != len(v2_events):
+            continue
+
+        _recompute_grace_and_principal_beams(
+            seg_entries, v2_events, records, rests, slash_flagged_grace
+        )
+        transposition = transpositions.get(pid, StaffTransposition(0, 0))
+
+        used_voices = {
+            field_int(n.findtext("voice"))
+            for n in v1_meas.findall("note")
+            if field_int(n.findtext("voice")) is not None
+        }
+        v2_voice = next((v for v in range(2, 9) if v not in used_voices), 2)
+
+        right_barline = None
+        for child in list(v1_meas):
+            if child.tag == "barline" and child.get("location") == "right":
+                right_barline = child
+                v1_meas.remove(child)
+
+        cursor = _measure_cursor_divs(v1_meas)
+        if cursor > 0:
+            backup = etree.SubElement(v1_meas, "backup")
+            etree.SubElement(backup, "duration").text = str(cursor)
+        if seg.start_edu > 0:
+            fwd_dur = int(round(seg.start_edu * v1_divs / EDU_PER_QUARTER))
+            if fwd_dur > 0:
+                fwd = etree.SubElement(v1_meas, "forward")
+                etree.SubElement(fwd, "duration").text = str(fwd_dur)
+
+        for (entnum, loc), notes in zip(seg_entries, v2_events, strict=True):
+            note_order += 1
+            note_by_part_entry[(pid, entnum)] = (note_order, notes[0])
+            _postprocess_event_notes(
+                entnum, loc.key_signature, notes, records, rests, transposition, entry_sizes
+            )
+            for note_el in notes:
+                v_el = note_el.find("voice")
+                if v_el is not None:
+                    v_el.text = str(v2_voice)
+                v1_meas.append(note_el)
+
+        if right_barline is not None:
+            v1_meas.append(right_barline)
+
+    return note_order
+
+
 def _export_musicxml(doc: EnigmaDocument) -> bytes:
     rests = _positioned_rests(doc)
     records = {int(record.attrs["entnum"]): record for record in doc.entries.of_tag("entry")}
@@ -1407,35 +1588,17 @@ def _export_musicxml(doc: EnigmaDocument) -> bytes:
         for entnum in [field_int(rec.attrs.get("entnum"))]
         if entnum is not None
     }
-    export_doc = doc
-    if rests:
-        entries = []
-        for record in doc.entries.records:
-            if field_int(record.attrs.get("entnum")) in rests:
-                fields = dict(record.fields)
-                fields.pop("note")
-                fields["numNotes"] = "0"
-                record = replace(record, fields=fields)
-            entries.append(record)
-        export_doc = EnigmaDocument(
-            version=doc.version,
-            header=doc.header,
-            mappings=doc.mappings,
-            options=doc.options,
-            others=doc.others,
-            details=doc.details,
-            entries=EntriesPool(tuple(entries)),
-            texts=doc.texts,
-        )
+    v1_doc, v2_doc, v2_segments = split_voice2_document(doc)
+    export_doc = _sanitize_positioned_rests_for_export(v1_doc, rests)
     xml = to_musicxml(build_score(export_doc))
     transpositions = {
         f"P{record.attrs['cmper']}": read_transposition(record)
         for record in doc.others.of_tag("staffSpec") if _is_score_record(record)
     }
-    locations = locate_entries(doc)
+    v1_locations = locate_entries(v1_doc)
     sources: dict[tuple[str, str, str], list[tuple[int, EntryLocation]]] = defaultdict(list)
-    for entnum in entry_chain(doc).order:
-        for location in locations.get(entnum, ()):
+    for entnum in entry_chain(v1_doc).order:
+        for location in v1_locations.get(entnum, ()):
             sources[(f"P{location.staff}", str(location.measure), str(location.layer))].append((entnum, location))
 
     tree = etree.parse(BytesIO(xml), etree.XMLParser(resolve_entities=False, no_network=True))
@@ -1468,41 +1631,31 @@ def _export_musicxml(doc: EnigmaDocument) -> bytes:
                 for (entnum, location), notes in zip(entries, events, strict=True):
                     note_order += 1
                     note_by_part_entry[(part_id, entnum)] = (note_order, notes[0])
-                    entry_rec = records[entnum]
-                    if _record_flag(entry_rec, "ignore"):
-                        for note_el in notes:
-                            note_el.set("print-object", "no")
-                    if entnum in entry_sizes:
-                        for note_el in notes:
-                            _apply_entry_size(note_el, entry_sizes[entnum])
-                    if _record_flag(entry_rec, "upStem"):
-                        for note_el in notes:
-                            _insert_note_stem(note_el, "up")
-                    elif _record_flag(entry_rec, "downStem"):
-                        for note_el in notes:
-                            _insert_note_stem(note_el, "down")
-                    if entnum in rests:
-                        position = spell_note(rests[entnum], decode_key(location.key_signature), transposition).written
-                        rest = notes[0].find("rest")
-                        etree.SubElement(rest, "display-step").text = position.letter
-                        etree.SubElement(rest, "display-octave").text = str(position.octave)
-                    else:
-                        raw_notes = _note_records_for_entry(entry_rec)
-                        parsed_notes = read_entry(entry_rec).notes
-                        if len(notes) > 1:
-                            for note_el, source in zip(notes, parsed_notes, strict=True):
-                                _restore_note_ties(note_el, source)
-                        for idx, note_el in enumerate(notes):
-                            note_rec = raw_notes[idx] if idx < len(raw_notes) else None
-                            if note_rec is not None and _record_flag(note_rec, "showAcci"):
-                                alter_text = note_el.findtext("pitch/alter")
-                                alter = int(alter_text) if alter_text is not None else 0
-                                _insert_accidental(note_el, alter, note_rec)
+                    _postprocess_event_notes(
+                        entnum, location.key_signature, notes, records, rests, transposition, entry_sizes
+                    )
+
+    all_locations = locate_entries(doc)
+    if v2_doc is not None and v2_segments:
+        note_order = _splice_voice2_segments(
+            tree,
+            doc,
+            v2_doc,
+            v2_segments,
+            records,
+            rests,
+            transpositions,
+            entry_sizes,
+            all_locations,
+            slash_flagged_grace,
+            note_by_part_entry,
+            note_order,
+        )
 
     enhance_musicxml_tree(
         tree,
         doc,
-        locations,
+        all_locations,
         _entry_beat_offsets(doc),
         note_by_part_entry,
     )
