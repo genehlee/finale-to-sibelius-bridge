@@ -612,6 +612,52 @@ def test_export_preserves_glissando_percussion_notehead_stems_and_empty_staff(tm
     assert p3_m1.findtext("note/notehead") == "x"
 
 
+def test_export_preserves_arpeggiate_mordent_octave_clef_and_enharmonic_respelling(tmp_path: Path) -> None:
+    def change(root: ET.Element) -> None:
+        others = root.find("./others")
+        details = root.find("./details")
+
+        clef_opts = ET.SubElement(root.find("./options"), "clefOptions")
+        for ch, adj in [(38, -10), (86, -3)]:
+            cd = ET.SubElement(clef_opts, "clefDef")
+            ET.SubElement(cd, "clefChar").text = str(ch)
+            ET.SubElement(cd, "adjust").text = str(adj)
+        root.find("./details/gfhold[@cmper2='1']/clefID").text = "1"
+
+        adef_arp = ET.SubElement(others, "articDef", cmper="31")
+        ET.SubElement(adef_arp, "charMain").text = "103"
+        adef_mord = ET.SubElement(others, "articDef", cmper="16")
+        ET.SubElement(adef_mord, "charMain").text = "109"
+        adef_unk = ET.SubElement(others, "articDef", cmper="34")
+        ET.SubElement(adef_unk, "charMain").text = "190"
+
+        for ent, did in [("1", "31"), ("2", "16"), ("3", "34")]:
+            aa = ET.SubElement(details, "articAssign", entnum=ent, inci="0")
+            ET.SubElement(aa, "articDef").text = did
+
+        e1_note = root.find("./entries/entry[@entnum='1']/note")
+        e1_note.find("harmAlt").text = "1"
+        ET.SubElement(e1_note, "showAcci")
+        na = ET.SubElement(details, "noteAlter", entnum="1", inci="0")
+        ET.SubElement(na, "noteID").text = "1"
+        ET.SubElement(na, "enharmonic")
+
+    score = _convert_notation_fixture(tmp_path, change)
+    m1 = score.find("./part/measure[@number='1']")
+    assert m1.findtext("attributes/clef/sign") == "G"
+    assert m1.findtext("attributes/clef/clef-octave-change") == "-1"
+
+    m1_notes = m1.findall("note")
+    assert m1_notes[0].findtext("pitch/step") == "D"
+    assert m1_notes[0].findtext("pitch/alter") == "-1"
+    assert m1_notes[0].findtext("accidental") == "flat"
+    assert m1_notes[0].find("notations/arpeggiate") is not None
+    assert m1_notes[1].find("notations/ornaments/mordent") is not None
+
+    manifest = PatchManifest.model_validate_json((tmp_path / "out" / "notation_manifest.json").read_text(encoding="utf-8"))
+    assert any("unmapped glyph IDs" in w for w in manifest.warnings)
+
+
 @pytest.mark.parametrize("field", ["measure_number", "staff_index", "voice_index"])
 def test_manifest_rejects_invalid_object_indices(field: str) -> None:
     doc = parse_enigma(SAMPLE_ENIGMA_XML.encode("utf-8"))

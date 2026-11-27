@@ -1158,6 +1158,29 @@ def extract_manifest_from_document(
     page_geometry = _extract_page_geometry(doc, systems, pages, warnings)
     measure_breaks = _extract_measure_breaks(doc, systems, pages)
 
+    supported_artic_chars = {46, 62, 45, 94, 44, 249, 223, 85, 117, 103, 109}
+    artic_chars = {
+        field_int(r.attrs.get("cmper")): field_int(r.fields.get("charMain"))
+        for r in doc.others.of_tag("articDef")
+        if _is_score_record(r)
+    }
+    unmapped_artic_count = 0
+    unmapped_artic_defs: set[int] = set()
+    for r in doc.details.of_tag("articAssign"):
+        if not _is_score_record(r):
+            continue
+        def_id = field_int(r.fields.get("articDef"))
+        ch = artic_chars.get(def_id) if def_id is not None else None
+        if ch is not None and ch not in supported_artic_chars:
+            unmapped_artic_count += 1
+            if def_id is not None:
+                unmapped_artic_defs.add(def_id)
+    if unmapped_artic_count:
+        warnings.append(
+            f"Omitted {unmapped_artic_count} articulation assignment(s) with unmapped glyph IDs "
+            f"(articDef {_format_int_preview(sorted(unmapped_artic_defs))})."
+        )
+
     overrides: List[ObjectOverridePatch] = []
     overrides.extend(
         _extract_expression_overrides(

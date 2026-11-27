@@ -11,7 +11,7 @@ from finale_file_parser.enigma.document import EnigmaDocument, Record, field_int
 from finale_file_parser.enigma.expressions import SCORE_WIDE_STAFF, expressions_by_measure
 from finale_file_parser.enigma.groups import staff_groups, staff_order
 from finale_file_parser.enigma.jumps import jumps_by_measure
-from finale_file_parser.enigma.clef import ClefSign, clef_definitions, default_clefs
+from finale_file_parser.enigma.clef import ClefSign, clef_definitions, clefs_by_measure, default_clefs
 from finale_file_parser.enigma.location import EntryLocation
 from finale_file_parser.enigma.percussion import percussion_notes
 from finale_file_parser.enigma.pitch import read_transposition
@@ -82,6 +82,14 @@ _OCTAVE_SHIFT_MAP = {
 
 _STACCATISSIMO_CHARS = frozenset({249, 223})
 _FERMATA_CHARS = frozenset({85, 117})
+_ARPEGGIO_CHARS = frozenset({103})
+_MORDENT_CHARS = frozenset({109})
+
+_OCTAVE_CLEF_CHARS = {
+    86: ("G", 2, -1),
+    160: ("G", 2, 1),
+    230: ("F", 4, -1),
+}
 
 _NOTATION_ORDER = {
     "tied": 0,
@@ -94,6 +102,7 @@ _NOTATION_ORDER = {
     "articulations": 7,
     "dynamics": 8,
     "fermata": 9,
+    "arpeggiate": 10,
 }
 
 _NOTE_BEFORE_STAFF = frozenset(
@@ -529,7 +538,7 @@ def _apply_extra_articulations(
         if entnum is None or def_id is None:
             continue
         ch = char_by_def.get(def_id)
-        if ch not in _STACCATISSIMO_CHARS and ch not in _FERMATA_CHARS:
+        if ch not in _STACCATISSIMO_CHARS and ch not in _FERMATA_CHARS and ch not in _ARPEGGIO_CHARS and ch not in _MORDENT_CHARS:
             continue
         for loc in locations.get(entnum, ()):
             target = note_by_part_entry.get((f"P{loc.staff}", entnum))
@@ -547,6 +556,14 @@ def _apply_extra_articulations(
                 notations = note_el.find("notations")
                 if notations is None or notations.find("fermata") is None:
                     _insert_notation(note_el, "fermata", {"type": "upright"})
+            elif ch in _ARPEGGIO_CHARS:
+                notations = note_el.find("notations")
+                if notations is None or notations.find("arpeggiate") is None:
+                    _insert_notation(note_el, "arpeggiate", {})
+            elif ch in _MORDENT_CHARS:
+                orn = _insert_ornament_container(note_el)
+                if orn.find("mordent") is None:
+                    etree.SubElement(orn, "mordent")
 
 
 def _event_notes(note_el: etree._Element) -> List[etree._Element]:
@@ -629,6 +646,63 @@ def _insert_unpitched(note_el: etree._Element, harm_lev: int, notehead: Optional
         _insert_notehead(note_el, notehead)
 
 
+_DIATONIC_LETTERS = "CDEFGAB"
+_LETTER_SEMITONES = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}
+_ALTER_TO_ACCIDENTAL = {
+    -2: "flat-flat",
+    -1: "flat",
+    0: "natural",
+    1: "sharp",
+    2: "double-sharp",
+}
+
+
+def _respell_pitch_enharmonic(note_el: etree._Element) -> None:
+    pitch_el = note_el.find("pitch")
+    if pitch_el is None:
+        return
+    step = pitch_el.findtext("step")
+    oct_str = pitch_el.findtext("octave")
+    if step not in _LETTER_SEMITONES or oct_str is None:
+        return
+    octave = int(oct_str)
+    alter = field_int(pitch_el.findtext("alter")) or 0
+    midi = (octave + 1) * 12 + _LETTER_SEMITONES[step] + alter
+
+    def _candidate(delta_steps: int) -> Tuple[str, int, int]:
+        pos = octave * 7 + _DIATONIC_LETTERS.index(step) + delta_steps
+        new_oct, idx = divmod(pos, 7)
+        new_step = _DIATONIC_LETTERS[idx]
+        new_alt = midi - ((new_oct + 1) * 12 + _LETTER_SEMITONES[new_step])
+        return new_step, new_oct, new_alt
+
+    if alter != 0:
+        new_step, new_oct, new_alt = _candidate(1 if alter > 0 else -1)
+    else:
+        down = _candidate(-1)
+        up = _candidate(1)
+        new_step, new_oct, new_alt = down if abs(down[2]) < abs(up[2]) else up
+
+    if abs(new_alt) > 2:
+        return
+
+    pitch_el.find("step").text = new_step
+    alt_el = pitch_el.find("alter")
+    if new_alt == 0:
+        if alt_el is not None:
+            pitch_el.remove(alt_el)
+    else:
+        if alt_el is None:
+            alt_el = etree.Element("alter")
+            pitch_el.insert(1, alt_el)
+        alt_el.text = str(new_alt)
+    pitch_el.find("octave").text = str(new_oct)
+
+    acc_el = note_el.find("accidental")
+    if acc_el is not None and new_alt in _ALTER_TO_ACCIDENTAL:
+        acc_el.text = _ALTER_TO_ACCIDENTAL[new_alt]
+
+
 def _apply_note_alters(
     doc: EnigmaDocument,
     locations: Dict[int, Tuple[EntryLocation, ...]],
@@ -639,19 +713,78 @@ def _apply_note_alters(
             continue
         entnum = field_int(rec.attrs.get("entnum"))
         note_id = field_int(rec.fields.get("noteID")) or 1
+        if entnum is None:
+            continue
         alt_nhead = field_int(rec.fields.get("altNhead"))
-        if entnum is None or alt_nhead is None:
+        notehead = _NOTEHEAD_GLYPH_MAP.get(alt_nhead) if alt_nhead is not None else None
+        enharmonic = "enharmonic" in rec.fields
+        pct = field_int(rec.fields.get("percent"))
+        if notehead is None and not enharmonic and pct is None:
             continue
-        notehead = _NOTEHEAD_GLYPH_MAP.get(alt_nhead)
-        if notehead is None:
-            continue
+
         for loc in locations.get(entnum, ()):
             target = note_by_part_entry.get((f"P{loc.staff}", entnum))
             if target is None:
                 continue
             notes_in_event = _event_notes(target[1])
-            if 1 <= note_id <= len(notes_in_event):
-                _insert_notehead(notes_in_event[note_id - 1], notehead)
+            if not (1 <= note_id <= len(notes_in_event)):
+                continue
+            note_el = notes_in_event[note_id - 1]
+            if notehead is not None:
+                _insert_notehead(note_el, notehead)
+            if enharmonic:
+                _respell_pitch_enharmonic(note_el)
+            if pct is not None:
+                type_el = note_el.find("type")
+                if type_el is not None:
+                    if pct < 90:
+                        type_el.set("size", "cue")
+                    elif pct > 110:
+                        type_el.set("size", "large")
+
+
+def _apply_octave_clefs(root: etree._Element, doc: EnigmaDocument) -> None:
+    clef_table = clef_definitions(doc)
+    octave_clefs = {
+        idx: _OCTAVE_CLEF_CHARS[cdef.clef_char]
+        for idx, cdef in clef_table.items()
+        if not cdef.is_shape and cdef.clef_char in _OCTAVE_CLEF_CHARS
+    }
+    if not octave_clefs:
+        return
+
+    defaults = default_clefs(doc)
+    at_measure = clefs_by_measure(doc)
+    for part in root.findall("part"):
+        pid = part.attrib.get("id", "")
+        if not pid.startswith("P"):
+            continue
+        staff_num = field_int(pid[1:])
+        if staff_num is None:
+            continue
+        current = defaults.get(staff_num, 0)
+        prev_emitted: Optional[int] = None
+        for meas in part.findall("measure"):
+            m_num = field_int(meas.attrib.get("number"))
+            if m_num is None:
+                continue
+            current = at_measure.get((staff_num, m_num), current)
+            if current != prev_emitted and current in octave_clefs:
+                sign, line, oct_chg = octave_clefs[current]
+                attrs = meas.find("attributes")
+                if attrs is None:
+                    attrs = etree.Element("attributes")
+                    insert_at = 1 if (len(meas) and meas[0].tag == "barline" and meas[0].get("location") == "left") else 0
+                    meas.insert(insert_at, attrs)
+                clef = attrs.find("clef")
+                if clef is None:
+                    clef = etree.SubElement(attrs, "clef")
+                else:
+                    clef.clear()
+                etree.SubElement(clef, "sign").text = sign
+                etree.SubElement(clef, "line").text = str(line)
+                etree.SubElement(clef, "clef-octave-change").text = str(oct_chg)
+            prev_emitted = current
 
 
 def _ensure_percussion_clef(attrs: etree._Element) -> None:
@@ -906,19 +1039,26 @@ def _add_empty_staves(root: etree._Element, doc: EnigmaDocument) -> None:
                     if kf is not None and kf.text is not None:
                         kf.text = str(int(kf.text) + trans.adjust)
                 if meas.get("number") == first_meas_num:
+                    clef_id = default_clef_ids.get(staff, 0)
+                    clef_def = clef_table.get(clef_id)
                     if is_perc:
                         _ensure_percussion_clef(attrs)
-                    else:
-                        clef_id = default_clef_ids.get(staff, 0)
-                        clef_def = clef_table.get(clef_id)
-                        if clef_def is not None and clef_def.sign in signs:
-                            sign, line = signs[clef_def.sign]
-                            for old_clef in attrs.findall("clef"):
-                                attrs.remove(old_clef)
-                            clef = etree.SubElement(attrs, "clef")
-                            etree.SubElement(clef, "sign").text = sign
-                            if line is not None:
-                                etree.SubElement(clef, "line").text = str(line)
+                    elif clef_def is not None and not clef_def.is_shape and clef_def.clef_char in _OCTAVE_CLEF_CHARS:
+                        sign, line, oct_chg = _OCTAVE_CLEF_CHARS[clef_def.clef_char]
+                        for old_clef in attrs.findall("clef"):
+                            attrs.remove(old_clef)
+                        clef = etree.SubElement(attrs, "clef")
+                        etree.SubElement(clef, "sign").text = sign
+                        etree.SubElement(clef, "line").text = str(line)
+                        etree.SubElement(clef, "clef-octave-change").text = str(oct_chg)
+                    elif clef_def is not None and clef_def.sign in signs:
+                        sign, line = signs[clef_def.sign]
+                        for old_clef in attrs.findall("clef"):
+                            attrs.remove(old_clef)
+                        clef = etree.SubElement(attrs, "clef")
+                        etree.SubElement(clef, "sign").text = sign
+                        if line is not None:
+                            etree.SubElement(clef, "line").text = str(line)
                     if trans is not None and not trans.is_concert and doc.version != "mus":
                         octaves, steps = divmod(abs(trans.interval), 7)
                         sign_t = -1 if trans.interval >= 0 else 1
@@ -1293,6 +1433,7 @@ def enhance_musicxml_tree(
     note_by_part_entry: Dict[Tuple[str, int], Tuple[int, etree._Element]],
 ) -> None:
     root = tree.getroot()
+    _apply_octave_clefs(root, doc)
     _add_empty_staves(root, doc)
     parts = root.findall("part")
     part_ids = [p.attrib["id"] for p in parts]
