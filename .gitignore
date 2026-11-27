@@ -1,1 +1,10 @@
 .env
+.venv/
+.venv-bootstrap/
+__pycache__/
+.pytest_cache/
+*.egg-info/
+/core-engine/build/
+node_modules/
+dist/
+target/

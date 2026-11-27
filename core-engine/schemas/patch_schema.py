@@ -2,7 +2,18 @@ from enum import Enum
 from typing import List, Optional
 from pydantic import BaseModel, Field
 
+EVPU_PER_INCH = 288.0
+EVPU_PER_MM = EVPU_PER_INCH / 25.4
 EVPU_PER_SPACE = 24.0
+EFIX_PER_EVPU = 64.0
+EFIX_PER_SPACE = EVPU_PER_SPACE * EFIX_PER_EVPU
+EVPU16THS_PER_EVPU = 16.0
+STANDARD_STAFF_SPACES = 4.0
+EDU_PER_QUARTER = 1024.0
+
+
+def evpu_to_mm(evpu: float) -> float:
+    return round(evpu / EVPU_PER_MM, 4)
 
 
 def evpu_to_spaces(evpu: float, staff_scale_pct: float = 100.0) -> float:
