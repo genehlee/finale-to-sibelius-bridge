@@ -1,20 +1,33 @@
 import argparse
 import json
 import re
+import sys
 import zipfile
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 from xml.sax.saxutils import quoteattr
 
-from finale_file_parser.enigma.document import EnigmaDocument, Record, field_int
+from finale_file_parser.container.models import CorruptContainerError
+from finale_file_parser.enigma.document import (
+    DetailsPool,
+    EnigmaDocument,
+    EntriesPool,
+    MalformedEnigmaError,
+    OthersPool,
+    Record,
+    field_int,
+)
 from finale_file_parser.enigma.groups import staff_order
-from finale_file_parser.enigma.location import EntryLocation, locate_entries
+from finale_file_parser.enigma.key import UnsupportedKeyError, decode_key
+from finale_file_parser.enigma.location import EntryLocation, MalformedScoreError, locate_entries
+from finale_file_parser.enigma.models import CorruptScoreError
 from finale_file_parser.enigma.text import plain_text
 from finale_file_parser.enigma.to_ir import RESERVED_STAFF, build_score
 from finale_file_parser.enigma.tuplet import entry_chain, sounded_durations, tuplets_by_entry
-from finale_file_parser.export.musicxml import to_musicxml
+from finale_file_parser.errors import FinaleFileError, NotFinaleFileError
+from finale_file_parser.export.musicxml import ExportError, to_musicxml
 from finale_file_parser.formats.dynamics import DYNAMICS_CATEGORY, described_dynamic, dynamic_for
 from finale_file_parser.reader import read_document
 
@@ -733,12 +746,317 @@ def _extract_tuplet_overrides(
     return overrides
 
 
+class BridgeInputError(Exception):
+    def __init__(self, message: str, error_type: str = "BridgeInputError") -> None:
+        super().__init__(message)
+        self.error_type = error_type
+
+
+def _translate_input_error(musx_path: Path, exc: Exception) -> BridgeInputError:
+    name = musx_path.name
+    exc_name = type(exc).__name__
+    detail = str(exc)
+
+    if isinstance(exc, BridgeInputError):
+        return exc
+    if isinstance(exc, CorruptContainerError):
+        if "no score.dat" in detail.lower():
+            return BridgeInputError(
+                f"Cannot convert '{name}': archive is missing 'score.dat' (metadata-only or incomplete .musx file).",
+                error_type=exc_name,
+            )
+        return BridgeInputError(
+            f"Cannot convert '{name}': corrupt or invalid .musx container ({detail}).",
+            error_type=exc_name,
+        )
+    if isinstance(exc, NotFinaleFileError):
+        return BridgeInputError(
+            f"Cannot convert '{name}': file is not a valid Finale .musx archive ({detail}).",
+            error_type=exc_name,
+        )
+    if isinstance(exc, CorruptScoreError):
+        lower = detail.lower()
+        if "not a gzip stream" in lower:
+            return BridgeInputError(
+                f"Cannot convert '{name}': score.dat payload is corrupt or not a valid encrypted Finale score.",
+                error_type=exc_name,
+            )
+        if "truncated gzip" in lower or "failed to inflate" in lower:
+            return BridgeInputError(
+                f"Cannot convert '{name}': score.dat stream is truncated or failed to decompress ({detail}).",
+                error_type=exc_name,
+            )
+        return BridgeInputError(
+            f"Cannot convert '{name}': corrupt Finale score data ({detail}).",
+            error_type=exc_name,
+        )
+    if isinstance(exc, MalformedEnigmaError):
+        return BridgeInputError(
+            f"Cannot convert '{name}': malformed EnigmaXML inside score.dat ({detail}).",
+            error_type=exc_name,
+        )
+    if isinstance(exc, MalformedScoreError):
+        return BridgeInputError(
+            f"Cannot convert '{name}': inconsistent Finale score structure ({detail}).",
+            error_type=exc_name,
+        )
+    if isinstance(exc, UnsupportedKeyError):
+        return BridgeInputError(
+            f"Cannot convert '{name}': unsupported key signature ({detail}).",
+            error_type=exc_name,
+        )
+    if isinstance(exc, ExportError):
+        return BridgeInputError(
+            f"Cannot convert '{name}': failed to build MusicXML ({detail}).",
+            error_type=exc_name,
+        )
+    if isinstance(exc, FinaleFileError):
+        return BridgeInputError(
+            f"Cannot convert '{name}': {detail}",
+            error_type=exc_name,
+        )
+    if isinstance(exc, IsADirectoryError):
+        return BridgeInputError(
+            f"Input path is a directory, expected a .musx file: {musx_path}",
+            error_type=exc_name,
+        )
+    if isinstance(exc, PermissionError):
+        return BridgeInputError(
+            f"Permission denied reading '{musx_path}': {detail}",
+            error_type=exc_name,
+        )
+    if isinstance(exc, OSError):
+        return BridgeInputError(
+            f"Failed to read '{musx_path}': {detail}",
+            error_type=exc_name,
+        )
+    return BridgeInputError(
+        f"Failed to convert '{name}': {detail}",
+        error_type=exc_name,
+    )
+
+
+def _format_int_preview(values: List[int], limit: int = 10) -> str:
+    ordered = sorted(set(values))
+    if len(ordered) <= limit:
+        return ", ".join(str(v) for v in ordered)
+    shown = ", ".join(str(v) for v in ordered[:limit])
+    return f"{shown}, ... ({len(ordered)} total)"
+
+
+def _collect_frame_entries(
+    others: OthersPool,
+    entry_next_map: Dict[int, Optional[int]],
+    frame_cmper: int,
+    target: set[int],
+) -> None:
+    frame_specs = tuple(
+        f for f in others.all_with("frameSpec", frame_cmper) if "part" not in f.attrs
+    )
+    for frame_spec in frame_specs:
+        start_val = field_int(frame_spec.fields.get("startEntry"))
+        end_val = field_int(frame_spec.fields.get("endEntry"))
+        if start_val is None or end_val is None:
+            continue
+        cur: Optional[int] = start_val
+        seen_chain: set[int] = set()
+        while cur is not None and cur not in seen_chain and len(seen_chain) <= 1_000_000:
+            if cur not in entry_next_map:
+                break
+            seen_chain.add(cur)
+            target.add(cur)
+            if cur == end_val:
+                break
+            cur = entry_next_map.get(cur)
+
+
+def _is_valid_tuplet_def(rec: Record) -> bool:
+    for key in ("symbolicNum", "symbolicDur", "refNum", "refDur"):
+        raw = rec.fields.get(key)
+        if not isinstance(raw, str):
+            return False
+        val = field_int(raw)
+        if val is None or val <= 0:
+            return False
+    return True
+
+
+def _normalize_enigma_document(doc: EnigmaDocument) -> Tuple[EnigmaDocument, List[str]]:
+    warnings: List[str] = []
+    others_changed = False
+    details_changed = False
+    entries_changed = False
+
+    keyless_measures: List[int] = []
+    unsupported_key_items: List[Tuple[int, str]] = []
+    new_others_records: List[Record] = []
+
+    for rec in doc.others.records:
+        if rec.tag == "measSpec" and _is_score_record(rec):
+            meas_num = field_int(rec.attrs.get("cmper"))
+            key_sig = rec.fields.get("keySig")
+            if isinstance(key_sig, Record):
+                raw_key_str = key_sig.fields.get("key")
+                if "keyless" in key_sig.fields or not isinstance(raw_key_str, str):
+                    new_fields = {k: v for k, v in rec.fields.items() if k != "keySig"}
+                    rec = replace(rec, fields=new_fields)
+                    others_changed = True
+                    if meas_num is not None:
+                        keyless_measures.append(meas_num)
+                else:
+                    try:
+                        raw_key = int(raw_key_str)
+                        decode_key(raw_key)
+                    except (ValueError, UnsupportedKeyError):
+                        new_fields = {k: v for k, v in rec.fields.items() if k != "keySig"}
+                        rec = replace(rec, fields=new_fields)
+                        others_changed = True
+                        if meas_num is not None:
+                            unsupported_key_items.append((meas_num, raw_key_str))
+        new_others_records.append(rec)
+
+    others_pool = OthersPool(tuple(new_others_records)) if others_changed else doc.others
+
+    valid_measures = {
+        meas_num
+        for rec in others_pool.of_tag("measSpec")
+        if _is_score_record(rec)
+        for meas_num in [field_int(rec.attrs.get("cmper"))]
+        if meas_num is not None
+    }
+
+    entry_next_map: Dict[int, Optional[int]] = {}
+    for rec in doc.entries.records:
+        entnum = field_int(rec.attrs.get("entnum"))
+        if entnum is not None:
+            entry_next_map[entnum] = field_int(rec.attrs.get("next"))
+
+    dropped_studio_measures: List[int] = []
+    dropped_studio_frames: List[int] = []
+    kept_frames: List[int] = []
+    prelim_details: List[Record] = []
+
+    for rec in doc.details.records:
+        if rec.tag == "gfhold" and _is_score_record(rec):
+            staff = field_int(rec.attrs.get("cmper1"))
+            measure = field_int(rec.attrs.get("cmper2"))
+            frame_ids = [
+                f_id
+                for field_name in ("frame1", "frame2", "frame3", "frame4")
+                for f_id in [field_int(rec.fields.get(field_name))]
+                if f_id is not None and f_id > 0
+            ]
+            if staff == RESERVED_STAFF and valid_measures and (measure is None or measure not in valid_measures):
+                details_changed = True
+                if measure is not None:
+                    dropped_studio_measures.append(measure)
+                dropped_studio_frames.extend(frame_ids)
+                continue
+            kept_frames.extend(frame_ids)
+        prelim_details.append(rec)
+
+    reachable_entries: set[int] = set()
+    for frame_id in kept_frames:
+        _collect_frame_entries(others_pool, entry_next_map, frame_id, reachable_entries)
+
+    studio_only_entries: set[int] = set()
+    for frame_id in dropped_studio_frames:
+        _collect_frame_entries(others_pool, entry_next_map, frame_id, studio_only_entries)
+    studio_only_entries -= reachable_entries
+
+    dropped_entnums: set[int] = set()
+    orphan_entnums: List[int] = []
+    surviving_entries: List[Record] = []
+    for rec in doc.entries.records:
+        entnum = field_int(rec.attrs.get("entnum"))
+        if entnum is not None and entnum not in reachable_entries:
+            entries_changed = True
+            dropped_entnums.add(entnum)
+            if entnum not in studio_only_entries:
+                orphan_entnums.append(entnum)
+            continue
+        surviving_entries.append(rec)
+
+    if dropped_entnums:
+        repaired_entries: List[Record] = []
+        for rec in surviving_entries:
+            new_attrs = dict(rec.attrs)
+            attr_changed = False
+            for link in ("prev", "next"):
+                link_id = field_int(new_attrs.get(link))
+                if link_id is not None and link_id != 0 and link_id in dropped_entnums:
+                    new_attrs[link] = "0"
+                    attr_changed = True
+            repaired_entries.append(replace(rec, attrs=new_attrs) if attr_changed else rec)
+        surviving_entries = repaired_entries
+
+    invalid_tuplet_entries: List[int] = []
+    final_details: List[Record] = []
+    for rec in prelim_details:
+        if rec.tag == "tupletDef" and _is_score_record(rec):
+            entnum = field_int(rec.attrs.get("entnum"))
+            if entnum is not None and entnum in dropped_entnums:
+                details_changed = True
+                continue
+            if not _is_valid_tuplet_def(rec):
+                details_changed = True
+                if entnum is not None:
+                    invalid_tuplet_entries.append(entnum)
+                continue
+        final_details.append(rec)
+
+    if keyless_measures:
+        warnings.append(
+            f"Normalized keyless signature(s) to C major in measure(s): {_format_int_preview(keyless_measures)}."
+        )
+    if unsupported_key_items:
+        measures = [m for m, _ in unsupported_key_items]
+        warnings.append(
+            f"Unsupported custom/microtonal key signature(s) in measure(s) {_format_int_preview(measures)} "
+            "fell back to C major; review pitches in Sibelius."
+        )
+    if dropped_studio_measures:
+        warnings.append(
+            f"Ignored Studio View (staff {RESERVED_STAFF}) records outside score measures: "
+            f"{_format_int_preview(dropped_studio_measures)}."
+        )
+    if orphan_entnums:
+        warnings.append(
+            f"Stripped {len(orphan_entnums)} unplaced orphan entry record(s) "
+            f"({_format_int_preview(orphan_entnums)}) not referenced by any measure frame."
+        )
+    if invalid_tuplet_entries:
+        warnings.append(
+            f"Ignored {len(invalid_tuplet_entries)} incomplete tuplet definition(s) missing positive ratio fields "
+            f"(entries: {_format_int_preview(invalid_tuplet_entries)})."
+        )
+
+    if not (others_changed or details_changed or entries_changed):
+        return doc, warnings
+
+    normalized = EnigmaDocument(
+        version=doc.version,
+        header=doc.header,
+        mappings=doc.mappings,
+        options=doc.options,
+        others=others_pool,
+        details=DetailsPool(tuple(final_details)) if details_changed else doc.details,
+        entries=EntriesPool(tuple(surviving_entries)) if entries_changed else doc.entries,
+        texts=doc.texts,
+    )
+    return normalized, warnings
+
+
 def extract_manifest_from_document(
     doc: EnigmaDocument,
     source_filename: str,
     preset: PresetMode = PresetMode.HYBRID,
+    initial_warnings: Optional[List[str]] = None,
 ) -> PatchManifest:
-    warnings: List[str] = []
+    warnings: List[str] = list(initial_warnings or ())
+    if initial_warnings is None:
+        doc, norm_warnings = _normalize_enigma_document(doc)
+        warnings.extend(norm_warnings)
     locations = locate_entries(doc)
     staff_index_map = _score_staff_index_map(doc, locations)
     systems, pages, system_to_page = _extract_systems_and_pages(doc)
@@ -793,17 +1111,34 @@ def extract_and_convert(
 ) -> Tuple[Path, Path]:
     if not musx_path.exists():
         raise FileNotFoundError(f"Input Finale score not found: {musx_path}")
+    if musx_path.is_dir():
+        raise BridgeInputError(
+            f"Input path is a directory, expected a .musx file: {musx_path}",
+            error_type="IsADirectoryError",
+        )
 
     output_dir.mkdir(parents=True, exist_ok=True)
     stem = musx_path.stem
     mxl_out = output_dir / f"{stem}.mxl"
     manifest_out = output_dir / f"{stem}_manifest.json"
 
-    doc = read_document(musx_path)
-    score = build_score(doc)
-    manifest = extract_manifest_from_document(doc, musx_path.name, preset=preset)
-    _write_compressed_mxl(to_musicxml(score), mxl_out)
-    manifest_out.write_text(manifest.model_dump_json(indent=2), encoding="utf-8")
+    try:
+        raw_doc = read_document(musx_path)
+        doc, norm_warnings = _normalize_enigma_document(raw_doc)
+        score = build_score(doc)
+        manifest = extract_manifest_from_document(
+            doc,
+            musx_path.name,
+            preset=preset,
+            initial_warnings=norm_warnings,
+        )
+        _write_compressed_mxl(to_musicxml(score), mxl_out)
+        manifest_out.write_text(manifest.model_dump_json(indent=2), encoding="utf-8")
+    except FileNotFoundError:
+        raise
+    except Exception as exc:
+        raise _translate_input_error(musx_path, exc) from exc
+
     return mxl_out, manifest_out
 
 
@@ -822,7 +1157,12 @@ if __name__ == "__main__":
     parser.add_argument("--preset", choices=["strict", "hybrid"], default="hybrid")
     args = parser.parse_args()
 
-    mxl_path, json_path = extract_and_convert(
-        args.musx_file, args.output_dir, PresetMode(args.preset)
-    )
+    try:
+        mxl_path, json_path = extract_and_convert(
+            args.musx_file, args.output_dir, PresetMode(args.preset)
+        )
+    except (BridgeInputError, FileNotFoundError, FinaleFileError, OSError, ValueError) as exc:
+        print(json.dumps({"stage": "error", "message": str(exc), "error_type": type(exc).__name__}))
+        print(str(exc), file=sys.stderr)
+        sys.exit(1)
     print(json.dumps({"mxl": str(mxl_path), "manifest": str(json_path)}))
