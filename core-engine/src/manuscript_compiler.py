@@ -116,31 +116,72 @@ def compile_manifest_to_plg(
         "        ovStaves = CreateSparseArray();",
         "        ovVoices = CreateSparseArray();",
         "        ovPositions = CreateSparseArray();",
+        "        ovEndBars = CreateSparseArray();",
+        "        ovEndPositions = CreateSparseArray();",
         "        ovCategories = CreateSparseArray();",
         "        ovTexts = CreateSparseArray();",
         "        ovDxSu = CreateSparseArray();",
         "        ovDySu = CreateSparseArray();",
+        "        ovRhDxSu = CreateSparseArray();",
+        "        ovRhDySu = CreateSparseArray();",
     ]
     ov_idx = 0
     for ov in manifest.object_overrides:
         if not _should_include_override(ov.category, ov.is_custom_override, manifest.preset_mode):
             continue
         pos_ticks = int(round(ov.beat_position * SIBELIUS_TICKS_PER_QUARTER))
+        end_bar = ov.end_measure_number if ov.end_measure_number is not None else 0
+        end_pos_ticks = (
+            int(round(ov.end_beat_position * SIBELIUS_TICKS_PER_QUARTER))
+            if ov.end_beat_position is not None
+            else -1
+        )
         dx_su = int(round(ov.dx_spaces * SIBELIUS_SU_PER_SPACE))
         dy_su = int(round(ov.dy_spaces * SIBELIUS_SU_PER_SPACE))
+        rh_dx_su = int(round(ov.rh_dx_spaces * SIBELIUS_SU_PER_SPACE))
+        rh_dy_su = int(round(ov.rh_dy_spaces * SIBELIUS_SU_PER_SPACE))
         text_expr = _ms_string_expr(ov.text_match)
         override_lines.append(f"        ovBars[{ov_idx}] = {ov.measure_number};")
         override_lines.append(f"        ovStaves[{ov_idx}] = {ov.staff_index};")
         override_lines.append(f"        ovVoices[{ov_idx}] = {ov.voice_index};")
         override_lines.append(f"        ovPositions[{ov_idx}] = {pos_ticks};")
+        override_lines.append(f"        ovEndBars[{ov_idx}] = {end_bar};")
+        override_lines.append(f"        ovEndPositions[{ov_idx}] = {end_pos_ticks};")
         override_lines.append(f"        ovCategories[{ov_idx}] = '{ov.category.value}';")
         override_lines.append(f"        ovTexts[{ov_idx}] = {text_expr};")
         override_lines.append(f"        ovDxSu[{ov_idx}] = {dx_su};")
         override_lines.append(f"        ovDySu[{ov_idx}] = {dy_su};")
+        override_lines.append(f"        ovRhDxSu[{ov_idx}] = {rh_dx_su};")
+        override_lines.append(f"        ovRhDySu[{ov_idx}] = {rh_dy_su};")
         ov_idx += 1
 
     geom = manifest.page_geometry
     space_mm = geom.staff_size_mm / STANDARD_STAFF_SPACES if geom.staff_size_mm > 0 else 1.75
+    right_page_left_mm = (
+        geom.right_page_left_margin_spaces * space_mm
+        if geom.right_page_left_margin_spaces is not None
+        else -1.0
+    )
+    right_page_right_mm = (
+        geom.right_page_right_margin_spaces * space_mm
+        if geom.right_page_right_margin_spaces is not None
+        else -1.0
+    )
+    first_indent_mm = (
+        geom.first_system_indent_mm
+        if geom.first_system_indent_mm is not None
+        else -1.0
+    )
+    sub_indent_mm = (
+        geom.subsequent_system_indent_mm
+        if geom.subsequent_system_indent_mm is not None
+        else -1.0
+    )
+    stave_spaces = (
+        geom.spaces_between_staves
+        if geom.spaces_between_staves is not None
+        else -1.0
+    )
     replacements = {
         "{{SCORE_NAME_EXPR}}": _ms_string_expr(Path(manifest.source_filename).stem),
         "{{PRESET_MODE_EXPR}}": _ms_string_expr(manifest.preset_mode.value),
@@ -152,6 +193,11 @@ def compile_manifest_to_plg(
         "{{BOTTOM_MARGIN_MM}}": _format_num(geom.bottom_margin_spaces * space_mm),
         "{{LEFT_MARGIN_MM}}": _format_num(geom.left_margin_spaces * space_mm),
         "{{RIGHT_MARGIN_MM}}": _format_num(geom.right_margin_spaces * space_mm),
+        "{{RIGHT_PAGE_LEFT_MARGIN_MM}}": _format_num(right_page_left_mm),
+        "{{RIGHT_PAGE_RIGHT_MARGIN_MM}}": _format_num(right_page_right_mm),
+        "{{FIRST_SYSTEM_INDENT_MM}}": _format_num(first_indent_mm),
+        "{{SUBSEQUENT_SYSTEM_INDENT_MM}}": _format_num(sub_indent_mm),
+        "{{SPACES_BETWEEN_STAVES}}": _format_num(stave_spaces),
         "{{BREAK_RECORDS_BLOCK}}": "\n".join(break_lines),
         "{{OVERRIDE_RECORDS_BLOCK}}": "\n".join(override_lines),
     }

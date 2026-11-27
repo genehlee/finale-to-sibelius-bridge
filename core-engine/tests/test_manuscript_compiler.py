@@ -90,6 +90,11 @@ def _sample_manifest(preset: PresetMode = PresetMode.STRICT) -> PatchManifest:
             bottom_margin_spaces=5.0,
             left_margin_spaces=4.5,
             right_margin_spaces=4.0,
+            right_page_left_margin_spaces=6.0,
+            right_page_right_margin_spaces=4.0,
+            first_system_indent_mm=12.7,
+            subsequent_system_indent_mm=2.5,
+            spaces_between_staves=9.0,
         ),
         measure_breaks=[
             MeasureBreakPatch(measure_number=2, break_type=BreakType.NONE, lock_system=False),
@@ -136,10 +141,14 @@ def _sample_manifest(preset: PresetMode = PresetMode.STRICT) -> PatchManifest:
                 staff_index=2,
                 voice_index=1,
                 beat_position=2.0,
+                end_measure_number=5,
+                end_beat_position=1.5,
                 category=ObjectCategory.HAIRPIN,
                 text_match=None,
                 dx_spaces=-1.0,
                 dy_spaces=-1.5,
+                rh_dx_spaces=0.5,
+                rh_dy_spaces=-0.25,
                 is_custom_override=True,
             ),
             ObjectOverridePatch(
@@ -228,6 +237,12 @@ def test_compile_manifest_generates_valid_utf16le_plg(tmp_path: Path) -> None:
     assert "pageWidthMm = 215.9;" in geom_body
     assert "pageHeightMm = 279.4;" in geom_body
     assert "staffSizeMm = 8.0;" in geom_body
+    assert "rightPageLeftMm = 12.0;" in geom_body
+    assert "rightPageRightMm = 8.0;" in geom_body
+    assert "firstIndentMm = 12.7;" in geom_body
+    assert "subIndentMm = 2.5;" in geom_body
+    assert "staveSpaces = 9.0;" in geom_body
+    assert "score.EngravingRules.SpacesBetweenStaves = staveSpaces;" in geom_body
     assert "topMarginMm = 12.0;" in geom_body
     assert "bottomMarginMm = 10.0;" in geom_body
     assert "leftMarginMm = 9.0;" in geom_body
@@ -251,10 +266,26 @@ def test_compile_manifest_generates_valid_utf16le_plg(tmp_path: Path) -> None:
     assert "ovDxSu[0] = 40;" in ov_body
     assert "ovDySu[0] = -80;" in ov_body
     assert "ovCategories[3] = 'hairpin';" in ov_body
+    assert "ovEndBars[3] = 5;" in ov_body
+    assert "ovEndPositions[3] = 384;" in ov_body
+    assert "ovRhDxSu[3] = 16;" in ov_body
+    assert "ovRhDySu[3] = -8;" in ov_body
     assert "ovCategories[4] = 'slur';" in ov_body
     assert "ovCategories[5] = 'custom_line';" in ov_body
     assert "ovCategories[6] = 'tuplet_bracket';" in ov_body
     assert "ovVoices[6] = 3;" in ov_body
+    assert "claimed = CreateSparseArray();" in ov_body
+    assert "unmatched" in ov_body
+    assert "MatchesLineEnd" in methods
+    assert "bestObj.RhDx =" in methods["ApplyOverrideInBar"]
+
+    run_body = methods["Run"]
+    assert "ContainsText(score.OtherInformation, markerPrefix)" in run_body
+    assert "score.OtherInformation =" in run_body
+    assert "Breaks:" in run_body
+    assert "Overrides:" in run_body
+    assert "IsClaimed" in methods
+    assert "ContainsText" in methods
 
 
 def test_hybrid_preset_filters_non_custom_dynamic_and_slur(tmp_path: Path) -> None:

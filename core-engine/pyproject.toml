@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "f2s-engine"
-version = "0.1.0"
+version = "0.2.0"
 description = "Standalone .musx to Sibelius layout-preserving patch engine"
 requires-python = ">=3.12"
 dependencies = [
@@ -27,6 +27,6 @@ f2s-engine = "cli:main"
 f2s-diff = "visual_diff:main"
 
 [tool.setuptools]
-py-modules = ["cli", "layout_extractor", "manuscript_compiler", "visual_diff"]
+py-modules = ["cli", "instrument_data", "layout_extractor", "manuscript_compiler", "mxl_enhancer", "visual_diff"]
 packages = ["schemas"]
 package-dir = {"" = "src", schemas = "schemas"}

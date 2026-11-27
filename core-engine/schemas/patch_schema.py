@@ -51,6 +51,11 @@ class PageGeometry(BaseModel):
     bottom_margin_spaces: float = Field(default=6.0)
     left_margin_spaces: float = Field(default=5.0)
     right_margin_spaces: float = Field(default=5.0)
+    right_page_left_margin_spaces: Optional[float] = None
+    right_page_right_margin_spaces: Optional[float] = None
+    first_system_indent_mm: Optional[float] = None
+    subsequent_system_indent_mm: Optional[float] = None
+    spaces_between_staves: Optional[float] = None
 
 
 class MeasureBreakPatch(BaseModel):
@@ -64,10 +69,14 @@ class ObjectOverridePatch(BaseModel):
     staff_index: int = Field(..., ge=1)
     voice_index: int = Field(default=1, ge=1, le=4)
     beat_position: float = Field(..., ge=0.0)
+    end_measure_number: Optional[int] = Field(default=None, ge=1)
+    end_beat_position: Optional[float] = Field(default=None, ge=0.0)
     category: ObjectCategory
     text_match: Optional[str] = None
     dx_spaces: float = 0.0
     dy_spaces: float = 0.0
+    rh_dx_spaces: float = 0.0
+    rh_dy_spaces: float = 0.0
     is_custom_override: bool = False
 
 

@@ -5,6 +5,9 @@ import sys
 import zipfile
 from collections import defaultdict
 from dataclasses import dataclass, replace
+from fractions import Fraction
+from io import BytesIO
+from statistics import median
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 from xml.sax.saxutils import quoteattr
@@ -19,9 +22,19 @@ from finale_file_parser.enigma.document import (
     Record,
     field_int,
 )
+from finale_file_parser.enigma.beams import BeamedNote, beams_for
 from finale_file_parser.enigma.groups import staff_order
 from finale_file_parser.enigma.key import UnsupportedKeyError, decode_key
 from finale_file_parser.enigma.location import EntryLocation, MalformedScoreError, locate_entries
+from finale_file_parser.enigma.music import Note, read_entry
+from finale_file_parser.enigma.pitch import (
+    StaffTransposition,
+    read_transposition,
+    spell_note,
+)
+from lxml import etree
+
+from mxl_enhancer import enhance_musicxml_tree
 from finale_file_parser.enigma.models import CorruptScoreError
 from finale_file_parser.enigma.text import plain_text
 from finale_file_parser.enigma.to_ir import RESERVED_STAFF, build_score
@@ -128,9 +141,7 @@ def _score_staff_index_map(doc: EnigmaDocument, locations: Dict[int, Tuple[Entry
         if loc.staff != RESERVED_STAFF
     }
     ordered = [s for s in staff_order(doc) if s != RESERVED_STAFF]
-    staves = [s for s in ordered if s in present] + sorted(present - set(ordered))
-    if not staves:
-        staves = ordered
+    staves = ordered + sorted(present - set(ordered))
     return {staff_id: idx for idx, staff_id in enumerate(staves, start=1)}
 
 
@@ -317,6 +328,40 @@ def _extract_page_geometry(
     )
     margin_scale_pct = (space_evpu / EVPU_PER_SPACE) * 100.0 if space_evpu > 0 else 100.0
 
+    right_page_left: Optional[float] = None
+    right_page_right: Optional[float] = None
+    first_indent_mm: Optional[float] = None
+    sub_indent_mm: Optional[float] = None
+    if score_fmt is not None:
+        if _record_flag(score_fmt, "facingPages"):
+            if "rightPageMarginLeft" in score_fmt.fields:
+                right_page_left = evpu_to_spaces(abs(_record_int(score_fmt, "rightPageMarginLeft", 0)), margin_scale_pct)
+            if "rightPageMarginRight" in score_fmt.fields:
+                right_page_right = evpu_to_spaces(abs(_record_int(score_fmt, "rightPageMarginRight", 0)), margin_scale_pct)
+        if _record_flag(score_fmt, "differentFirstSysMargin") and "firstSysMarginLeft" in score_fmt.fields:
+            val = _record_int(score_fmt, "firstSysMarginLeft", -1)
+            if val >= 0:
+                first_indent_mm = evpu_to_mm(val * (page_pct / 100.0))
+        if "sysMarginLeft" in score_fmt.fields:
+            val = _record_int(score_fmt, "sysMarginLeft", -1)
+            if val >= 0:
+                sub_indent_mm = evpu_to_mm(val * (page_pct / 100.0))
+
+    dist_values: List[int] = []
+    for rec in doc.others.of_tag("instUsed"):
+        if _is_score_record(rec) and rec.attrs.get("cmper") == "0" and "distFromTop" in rec.fields:
+            dist_values.append(_record_int(rec, "distFromTop", 0))
+    spaces_between_staves: Optional[float] = None
+    if len(dist_values) >= 2:
+        gaps = [
+            round(abs(dist_values[i + 1] - dist_values[i]) / EVPU_PER_SPACE - STANDARD_STAFF_SPACES, 4)
+            for i in range(len(dist_values) - 1)
+            if abs(dist_values[i + 1] - dist_values[i]) > 0
+        ]
+        positive_gaps = [g for g in gaps if g >= 1.0]
+        if positive_gaps:
+            spaces_between_staves = round(float(median(positive_gaps)), 4)
+
     return PageGeometry(
         page_width_mm=evpu_to_mm(width_evpu) if width_evpu > 0 else defaults.page_width_mm,
         page_height_mm=evpu_to_mm(height_evpu) if height_evpu > 0 else defaults.page_height_mm,
@@ -325,6 +370,11 @@ def _extract_page_geometry(
         bottom_margin_spaces=evpu_to_spaces(marg_bottom, margin_scale_pct) if has_margins else defaults.bottom_margin_spaces,
         left_margin_spaces=evpu_to_spaces(marg_left, margin_scale_pct) if has_margins else defaults.left_margin_spaces,
         right_margin_spaces=evpu_to_spaces(marg_right, margin_scale_pct) if has_margins else defaults.right_margin_spaces,
+        right_page_left_margin_spaces=right_page_left,
+        right_page_right_margin_spaces=right_page_right,
+        first_system_indent_mm=first_indent_mm,
+        subsequent_system_indent_mm=sub_indent_mm,
+        spaces_between_staves=spaces_between_staves,
     )
 
 
@@ -624,6 +674,47 @@ def _smart_shape_category(shape_type: str) -> Optional[ObjectCategory]:
     return ObjectCategory.CUSTOM_LINE
 
 
+def _resolve_smart_shape_endpoint(
+    seg: Optional[Record],
+    locations: Dict[int, Tuple[EntryLocation, ...]],
+    entry_beats: Dict[Tuple[int, int, int, int], float],
+    default_staff_id: int = 0,
+) -> Optional[Tuple[int, int, int, float, int, int]]:
+    if seg is None:
+        return None
+    end_pt = _nested_record(seg, "endPt")
+    if end_pt is None:
+        return None
+
+    entry_num = _record_int(end_pt, "entryNum", 0)
+    staff_id = _record_int(end_pt, "inst", default_staff_id)
+    measure = _record_int(end_pt, "meas", 0)
+    voice_idx = 1
+    beat_pos = round(max(0, _record_int(end_pt, "edu", 0)) / EDU_PER_QUARTER, 4)
+
+    if entry_num > 0 and entry_num in locations:
+        matched_loc = next(
+            (loc for loc in locations[entry_num] if loc.staff == staff_id and loc.measure == measure),
+            locations[entry_num][0],
+        )
+        staff_id = matched_loc.staff
+        measure = matched_loc.measure
+        voice_idx = matched_loc.layer if 1 <= matched_loc.layer <= 4 else 1
+        beat_pos = entry_beats.get(
+            (entry_num, matched_loc.staff, matched_loc.measure, matched_loc.layer),
+            beat_pos,
+        )
+
+    dx_evpu = 0
+    dy_evpu = 0
+    end_pt_adj = _nested_record(seg, "endPtAdj")
+    if end_pt_adj is not None and _record_flag(end_pt_adj, "on"):
+        dx_evpu = _record_int(end_pt_adj, "x", 0)
+        dy_evpu = _record_int(end_pt_adj, "y", 0)
+
+    return staff_id, measure, voice_idx, beat_pos, dx_evpu, dy_evpu
+
+
 def _extract_smart_shape_overrides(
     doc: EnigmaDocument,
     staff_index_map: Dict[int, int],
@@ -643,43 +734,40 @@ def _extract_smart_shape_overrides(
         if category is None:
             continue
 
-        start_seg = _nested_record(rec, "startTermSeg")
-        if start_seg is None:
+        start_info = _resolve_smart_shape_endpoint(
+            _nested_record(rec, "startTermSeg"), locations, entry_beats
+        )
+        if start_info is None:
             continue
-        end_pt = _nested_record(start_seg, "endPt")
-        end_pt_adj = _nested_record(start_seg, "endPtAdj")
-        if end_pt is None or end_pt_adj is None or not _record_flag(end_pt_adj, "on"):
+        staff_id, measure, voice_idx, beat_pos, dx_evpu, dy_evpu = start_info
+
+        end_info = _resolve_smart_shape_endpoint(
+            _nested_record(rec, "endTermSeg"), locations, entry_beats, default_staff_id=staff_id
+        )
+        end_measure: Optional[int] = None
+        end_beat: Optional[float] = None
+        rh_dx_evpu = 0
+        rh_dy_evpu = 0
+        if end_info is not None:
+            e_staff, e_meas, _e_voice, e_beat, rh_dx_evpu, rh_dy_evpu = end_info
+            if e_meas >= 1 and (e_staff == 0 or e_staff == staff_id):
+                end_measure = e_meas
+                end_beat = e_beat
+
+        if dx_evpu == 0 and dy_evpu == 0 and rh_dx_evpu == 0 and rh_dy_evpu == 0:
             continue
-
-        dx_evpu = _record_int(end_pt_adj, "x", 0)
-        dy_evpu = _record_int(end_pt_adj, "y", 0)
-        if dx_evpu == 0 and dy_evpu == 0:
-            continue
-
-        entry_num = _record_int(end_pt, "entryNum", 0)
-        staff_id = _record_int(end_pt, "inst", 0)
-        measure = _record_int(end_pt, "meas", 0)
-        voice_idx = 1
-        beat_pos = round(max(0, _record_int(end_pt, "edu", 0)) / EDU_PER_QUARTER, 4)
-
-        if entry_num > 0 and entry_num in locations:
-            matched_loc = next(
-                (loc for loc in locations[entry_num] if loc.staff == staff_id and loc.measure == measure),
-                locations[entry_num][0],
-            )
-            staff_id = matched_loc.staff
-            measure = matched_loc.measure
-            voice_idx = matched_loc.layer if 1 <= matched_loc.layer <= 4 else 1
-            beat_pos = entry_beats.get(
-                (entry_num, matched_loc.staff, matched_loc.measure, matched_loc.layer),
-                beat_pos,
-            )
-
         if measure < 1 or staff_id not in staff_index_map:
             continue
 
-        scale_pct = _staff_scale_pct(
+        start_scale_pct = _staff_scale_pct(
             doc, systems, pages, system_to_page, meas_to_sys, measure, staff_id
+        )
+        end_scale_pct = (
+            _staff_scale_pct(
+                doc, systems, pages, system_to_page, meas_to_sys, end_measure, staff_id
+            )
+            if end_measure is not None
+            else start_scale_pct
         )
         overrides.append(
             ObjectOverridePatch(
@@ -687,10 +775,14 @@ def _extract_smart_shape_overrides(
                 staff_index=staff_index_map[staff_id],
                 voice_index=voice_idx,
                 beat_position=beat_pos,
+                end_measure_number=end_measure,
+                end_beat_position=end_beat,
                 category=category,
                 text_match=None,
-                dx_spaces=evpu_to_spaces(float(dx_evpu), scale_pct),
-                dy_spaces=evpu_to_spaces(float(dy_evpu), scale_pct),
+                dx_spaces=evpu_to_spaces(float(dx_evpu), start_scale_pct),
+                dy_spaces=evpu_to_spaces(float(dy_evpu), start_scale_pct),
+                rh_dx_spaces=evpu_to_spaces(float(rh_dx_evpu), end_scale_pct),
+                rh_dy_spaces=evpu_to_spaces(float(rh_dy_evpu), end_scale_pct),
                 is_custom_override=True,
             )
         )
@@ -1104,6 +1196,297 @@ def extract_manifest_from_document(
     )
 
 
+def _positioned_rests(doc: EnigmaDocument) -> dict[int, Note]:
+    if doc.version == "mus":
+        return {}
+    rests = {}
+    for record in doc.entries.of_tag("entry"):
+        if "isNote" not in record.fields and record.fields.get("numNotes") == "1":
+            entry = read_entry(record)
+            rests[entry.entnum] = entry.notes[0]
+    return rests
+
+
+def _append_transpose(attributes: etree._Element, transposition: StaffTransposition) -> None:
+    interval = transposition.interval
+    octaves, steps = divmod(abs(interval), 7)
+    sign = -1 if interval >= 0 else 1
+    octave_change = sign * octaves
+    semitones = (7 * transposition.adjust) % 12 + 12 * (interval // 7)
+    transpose = etree.SubElement(attributes, "transpose")
+    etree.SubElement(transpose, "diatonic").text = str(sign * steps)
+    etree.SubElement(transpose, "chromatic").text = str(-semitones - 12 * octave_change)
+    if octave_change:
+        etree.SubElement(transpose, "octave-change").text = str(octave_change)
+
+
+def _restore_note_ties(note: etree._Element, source: Note) -> None:
+    directions = {kind for kind, present in (("start", source.tie_start), ("stop", source.tie_end)) if present}
+    for tie in note.findall("tie"):
+        if tie.get("type") not in directions:
+            note.remove(tie)
+    notations = note.find("notations")
+    if notations is not None:
+        for tie in notations.findall("tied"):
+            if tie.get("type") not in directions:
+                notations.remove(tie)
+        if not len(notations):
+            note.remove(notations)
+
+
+_ALTER_TO_ACCIDENTAL = {
+    -2: "flat-flat",
+    -1: "flat",
+    0: "natural",
+    1: "sharp",
+    2: "double-sharp",
+}
+_BEFORE_ACCIDENTAL_TAGS = frozenset(
+    {"grace", "chord", "pitch", "rest", "duration", "tie", "instrument", "voice", "type", "dot"}
+)
+_BEFORE_BEAM_TAGS = frozenset(
+    {"grace", "chord", "pitch", "rest", "duration", "tie", "instrument", "voice", "type", "dot", "accidental", "time-modification", "stem", "notehead", "staff"}
+)
+
+
+def _insert_accidental(note_el: etree._Element, alter: int, note_rec: Optional[Record]) -> None:
+    if note_el.find("accidental") is not None:
+        return
+    acc_name = _ALTER_TO_ACCIDENTAL.get(alter)
+    if acc_name is None:
+        return
+    attrs: Dict[str, str] = {}
+    if note_rec is not None and _record_flag(note_rec, "parenAcci"):
+        attrs["parentheses"] = "yes"
+    acc_el = etree.Element("accidental", attrs)
+    acc_el.text = acc_name
+    insert_idx = len(note_el)
+    for idx, child in enumerate(note_el):
+        if child.tag not in _BEFORE_ACCIDENTAL_TAGS:
+            insert_idx = idx
+            break
+    note_el.insert(insert_idx, acc_el)
+
+
+def _set_note_beams(note_el: etree._Element, beams: Tuple[object, ...]) -> None:
+    for old in note_el.findall("beam"):
+        note_el.remove(old)
+    if not beams:
+        return
+    insert_idx = len(note_el)
+    for idx, child in enumerate(note_el):
+        if child.tag not in _BEFORE_BEAM_TAGS:
+            insert_idx = idx
+            break
+    for offset, beam in enumerate(beams):
+        el = etree.Element("beam", {"number": str(beam.number)})
+        el.text = beam.type
+        note_el.insert(insert_idx + offset, el)
+
+
+def _insert_note_stem(note_el: etree._Element, direction: str) -> None:
+    if note_el.find("stem") is not None:
+        return
+    stem = etree.Element("stem")
+    stem.text = direction
+    insert_idx = len(note_el)
+    for idx, child in enumerate(note_el):
+        if child.tag in {"notehead", "staff", "beam", "notations", "lyric"}:
+            insert_idx = idx
+            break
+    note_el.insert(insert_idx, stem)
+
+
+def _apply_entry_size(note_el: etree._Element, percent: int) -> None:
+    type_el = note_el.find("type")
+    if type_el is None:
+        return
+    if percent < 90:
+        type_el.set("size", "cue")
+    elif percent > 110:
+        type_el.set("size", "large")
+
+
+def _note_records_for_entry(record: Record) -> Tuple[Record, ...]:
+    raw = record.fields.get("note")
+    if isinstance(raw, Record):
+        return (raw,)
+    if isinstance(raw, tuple):
+        return tuple(r for r in raw if isinstance(r, Record))
+    return ()
+
+
+def _recompute_grace_and_principal_beams(
+    entries: List[Tuple[int, EntryLocation]],
+    events: List[List[etree._Element]],
+    records: Dict[int, Record],
+    rests: dict[int, Note],
+    slash_flagged_grace: bool,
+) -> None:
+    has_grace = any("graceNote" in records[entnum].fields for entnum, _ in entries)
+    if not has_grace:
+        return
+
+    principal_indices: List[int] = []
+    grace_runs: List[List[int]] = []
+    cur_grace: List[int] = []
+    for idx, (entnum, _) in enumerate(entries):
+        rec = records[entnum]
+        if "graceNote" in rec.fields:
+            cur_grace.append(idx)
+        else:
+            if cur_grace:
+                grace_runs.append(cur_grace)
+                cur_grace = []
+            principal_indices.append(idx)
+    if cur_grace:
+        grace_runs.append(cur_grace)
+
+    def _to_beamed(idx: int) -> BeamedNote:
+        entnum, _ = entries[idx]
+        rec = records[entnum]
+        parsed = read_entry(rec)
+        return BeamedNote(
+            written_duration=Fraction(parsed.duration.edu, 4096),
+            dots=parsed.duration.dots,
+            is_rest=(parsed.is_rest or entnum in rests),
+            starts_group="beam" in rec.fields,
+        )
+
+    if principal_indices:
+        p_beams = beams_for([_to_beamed(idx) for idx in principal_indices])
+        for idx, b_list in zip(principal_indices, p_beams, strict=True):
+            _set_note_beams(events[idx][0], b_list)
+
+    for run in grace_runs:
+        g_beams = beams_for([_to_beamed(idx) for idx in run]) if len(run) >= 2 else [() for _ in run]
+        for idx, b_list in zip(run, g_beams, strict=True):
+            note_el = events[idx][0]
+            _set_note_beams(note_el, b_list)
+            entnum, _ = entries[idx]
+            rec = records[entnum]
+            grace_el = note_el.find("grace")
+            if grace_el is not None and not b_list:
+                parsed = read_entry(rec)
+                if parsed.duration.edu <= 512 and (slash_flagged_grace or _record_flag(rec, "slashGrace")):
+                    grace_el.set("slash", "yes")
+
+
+def _export_musicxml(doc: EnigmaDocument) -> bytes:
+    rests = _positioned_rests(doc)
+    records = {int(record.attrs["entnum"]): record for record in doc.entries.of_tag("entry")}
+    grace_opts = doc.options.get("graceNoteOptions")
+    slash_flagged_grace = grace_opts is not None and _record_flag(grace_opts, "slashFlaggedGraceNotes")
+    entry_sizes = {
+        entnum: _record_int(rec, "percent", 100)
+        for rec in doc.details.of_tag("entrySize")
+        if _is_score_record(rec)
+        for entnum in [field_int(rec.attrs.get("entnum"))]
+        if entnum is not None
+    }
+    export_doc = doc
+    if rests:
+        entries = []
+        for record in doc.entries.records:
+            if field_int(record.attrs.get("entnum")) in rests:
+                fields = dict(record.fields)
+                fields.pop("note")
+                fields["numNotes"] = "0"
+                record = replace(record, fields=fields)
+            entries.append(record)
+        export_doc = EnigmaDocument(
+            version=doc.version,
+            header=doc.header,
+            mappings=doc.mappings,
+            options=doc.options,
+            others=doc.others,
+            details=doc.details,
+            entries=EntriesPool(tuple(entries)),
+            texts=doc.texts,
+        )
+    xml = to_musicxml(build_score(export_doc))
+    transpositions = {
+        f"P{record.attrs['cmper']}": read_transposition(record)
+        for record in doc.others.of_tag("staffSpec") if _is_score_record(record)
+    }
+    locations = locate_entries(doc)
+    sources: dict[tuple[str, str, str], list[tuple[int, EntryLocation]]] = defaultdict(list)
+    for entnum in entry_chain(doc).order:
+        for location in locations.get(entnum, ()):
+            sources[(f"P{location.staff}", str(location.measure), str(location.layer))].append((entnum, location))
+
+    tree = etree.parse(BytesIO(xml), etree.XMLParser(resolve_entities=False, no_network=True))
+    note_by_part_entry: Dict[Tuple[str, int], Tuple[int, etree._Element]] = {}
+    note_order = 0
+    for part in tree.findall("part"):
+        part_id = part.attrib["id"]
+        transposition = transpositions.get(part_id, StaffTransposition(interval=0, adjust=0))
+        for index, measure in enumerate(part.findall("measure")):
+            if transposition.adjust:
+                key = measure.find("attributes/key/fifths")
+                if key is not None:
+                    key.text = str(int(key.text) + transposition.adjust)
+            if index == 0 and not transposition.is_concert and doc.version != "mus":
+                _append_transpose(measure.find("attributes"), transposition)
+
+            groups: dict[str, list[list[etree._Element]]] = defaultdict(list)
+            for note in measure.findall("note"):
+                voice = groups[note.findtext("voice")]
+                if note.find("chord") is None:
+                    voice.append([])
+                voice[-1].append(note)
+            for layer, events in groups.items():
+                entries = sources.get((part_id, measure.attrib["number"], layer), ())
+                if not entries:
+                    continue
+                _recompute_grace_and_principal_beams(
+                    entries, events, records, rests, slash_flagged_grace
+                )
+                for (entnum, location), notes in zip(entries, events, strict=True):
+                    note_order += 1
+                    note_by_part_entry[(part_id, entnum)] = (note_order, notes[0])
+                    entry_rec = records[entnum]
+                    if _record_flag(entry_rec, "ignore"):
+                        for note_el in notes:
+                            note_el.set("print-object", "no")
+                    if entnum in entry_sizes:
+                        for note_el in notes:
+                            _apply_entry_size(note_el, entry_sizes[entnum])
+                    if _record_flag(entry_rec, "upStem"):
+                        for note_el in notes:
+                            _insert_note_stem(note_el, "up")
+                    elif _record_flag(entry_rec, "downStem"):
+                        for note_el in notes:
+                            _insert_note_stem(note_el, "down")
+                    if entnum in rests:
+                        position = spell_note(rests[entnum], decode_key(location.key_signature), transposition).written
+                        rest = notes[0].find("rest")
+                        etree.SubElement(rest, "display-step").text = position.letter
+                        etree.SubElement(rest, "display-octave").text = str(position.octave)
+                    else:
+                        raw_notes = _note_records_for_entry(entry_rec)
+                        parsed_notes = read_entry(entry_rec).notes
+                        if len(notes) > 1:
+                            for note_el, source in zip(notes, parsed_notes, strict=True):
+                                _restore_note_ties(note_el, source)
+                        for idx, note_el in enumerate(notes):
+                            note_rec = raw_notes[idx] if idx < len(raw_notes) else None
+                            if note_rec is not None and _record_flag(note_rec, "showAcci"):
+                                alter_text = note_el.findtext("pitch/alter")
+                                alter = int(alter_text) if alter_text is not None else 0
+                                _insert_accidental(note_el, alter, note_rec)
+
+    enhance_musicxml_tree(
+        tree,
+        doc,
+        locations,
+        _entry_beat_offsets(doc),
+        note_by_part_entry,
+    )
+    etree.indent(tree, space="  ")
+    return etree.tostring(tree, encoding="UTF-8", xml_declaration=True) + b"\n"
+
+
 def extract_and_convert(
     musx_path: Path,
     output_dir: Path,
@@ -1125,14 +1508,13 @@ def extract_and_convert(
     try:
         raw_doc = read_document(musx_path)
         doc, norm_warnings = _normalize_enigma_document(raw_doc)
-        score = build_score(doc)
         manifest = extract_manifest_from_document(
             doc,
             musx_path.name,
             preset=preset,
             initial_warnings=norm_warnings,
         )
-        _write_compressed_mxl(to_musicxml(score), mxl_out)
+        _write_compressed_mxl(_export_musicxml(doc), mxl_out)
         manifest_out.write_text(manifest.model_dump_json(indent=2), encoding="utf-8")
     except FileNotFoundError:
         raise

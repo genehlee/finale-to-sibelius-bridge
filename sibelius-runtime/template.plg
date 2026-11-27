@@ -10,14 +10,27 @@
         }
 
         score = Sibelius.ActiveScore;
+        markerPrefix = '[FinaleBridge:';
+        marker = markerPrefix & {{SCORE_NAME_EXPR}} & ':' & {{PRESET_MODE_EXPR}} & ']';
+        if (ContainsText(score.OtherInformation, markerPrefix)) {
+            Sibelius.MessageBox('A FinaleBridge patch was already applied to this score. Re-import the .mxl file before running a patch again to avoid doubling layout offsets.');
+            return False;
+        }
+
         score.Redraw = False;
 
         ApplyPageGeometry(score);
-        ApplyMeasureBreaks(score);
-        ApplyObjectOverrides(score);
+        breaksResult = ApplyMeasureBreaks(score);
+        overridesResult = ApplyObjectOverrides(score);
+
+        if (Length(score.OtherInformation) > 0) {
+            score.OtherInformation = score.OtherInformation & '\n' & marker;
+        } else {
+            score.OtherInformation = marker;
+        }
 
         score.Redraw = True;
-        Sibelius.MessageBox('Finale layout patch (' & {{PRESET_MODE_EXPR}} & ') applied to ' & {{SCORE_NAME_EXPR}} & '.');
+        Sibelius.MessageBox('Finale layout patch (' & {{PRESET_MODE_EXPR}} & ') applied to ' & {{SCORE_NAME_EXPR}} & '.\nBreaks: ' & breaksResult & '\nOverrides: ' & overridesResult);
         return True;
     }"
 
@@ -55,6 +68,29 @@
         if (rightMarginMm >= 0) {
             setup.PageRightMargin = rightMarginMm;
         }
+
+        rightPageLeftMm = {{RIGHT_PAGE_LEFT_MARGIN_MM}};
+        rightPageRightMm = {{RIGHT_PAGE_RIGHT_MARGIN_MM}};
+        if (rightPageLeftMm >= 0) {
+            setup.RightPageLeftMargin = rightPageLeftMm;
+        }
+        if (rightPageRightMm >= 0) {
+            setup.RightPageRightMargin = rightPageRightMm;
+        }
+
+        firstIndentMm = {{FIRST_SYSTEM_INDENT_MM}};
+        subIndentMm = {{SUBSEQUENT_SYSTEM_INDENT_MM}};
+        if (firstIndentMm >= 0) {
+            setup.StaffLeftMarginFullNames = firstIndentMm;
+        }
+        if (subIndentMm >= 0) {
+            setup.StaffLeftMarginShortNames = subIndentMm;
+        }
+
+        staveSpaces = {{SPACES_BETWEEN_STAVES}};
+        if (staveSpaces > 0) {
+            score.EngravingRules.SpacesBetweenStaves = staveSpaces;
+        }
         return True;
     }"
 
@@ -62,10 +98,11 @@
 {{BREAK_RECORDS_BLOCK}}
 
         if (breakBars.Length = 0) {
-            return False;
+            return '0/0';
         }
 
         sysStaff = score.SystemStaff;
+        appliedCount = 0;
         for i = 0 to breakBars.Length {
             barNum = breakBars[i];
             bType = breakTypes[i];
@@ -82,37 +119,45 @@
                         bar.BreakType = EndOfSystemOrPage;
                     }
                 }
+                appliedCount = appliedCount + 1;
             }
         }
-        return True;
+        return appliedCount & '/' & breakBars.Length;
     }"
 
     ApplyObjectOverrides "(score) {
 {{OVERRIDE_RECORDS_BLOCK}}
 
         if (ovBars.Length = 0) {
-            return False;
+            return '0/0';
         }
 
         strictMode = {{STRICT_MODE_BOOL}};
         sysStaff = score.SystemStaff;
+        claimed = CreateSparseArray();
+        appliedCount = 0;
+        missedCount = 0;
 
         for i = 0 to ovBars.Length {
             barNum = ovBars[i];
             staffIdx = ovStaves[i];
             voiceNum = ovVoices[i];
             targetPos = ovPositions[i];
+            endBarNum = ovEndBars[i];
+            endTargetPos = ovEndPositions[i];
             objCat = ovCategories[i];
             matchText = ovTexts[i];
             dxSu = ovDxSu[i];
             dySu = ovDySu[i];
+            rhDxSu = ovRhDxSu[i];
+            rhDySu = ovRhDySu[i];
 
             applied = False;
 
             if (objCat = 'rehearsal_mark') {
                 if (barNum >= 1 and barNum <= sysStaff.BarCount) {
                     sysBar = sysStaff.NthBar(barNum);
-                    applied = ApplyOverrideInBar(sysBar, voiceNum, targetPos, objCat, matchText, dxSu, dySu, strictMode);
+                    applied = ApplyOverrideInBar(sysBar, voiceNum, targetPos, endBarNum, endTargetPos, objCat, matchText, dxSu, dySu, rhDxSu, rhDySu, strictMode, claimed);
                 }
             }
 
@@ -120,29 +165,41 @@
                 staff = score.NthStaff(staffIdx);
                 if (barNum >= 1 and barNum <= staff.BarCount) {
                     bar = staff.NthBar(barNum);
-                    applied = ApplyOverrideInBar(bar, voiceNum, targetPos, objCat, matchText, dxSu, dySu, strictMode);
+                    applied = ApplyOverrideInBar(bar, voiceNum, targetPos, endBarNum, endTargetPos, objCat, matchText, dxSu, dySu, rhDxSu, rhDySu, strictMode, claimed);
                 }
             }
 
             if (applied = False and (objCat = 'expression_text' or objCat = 'technique_text' or objCat = 'dynamic')) {
                 if (barNum >= 1 and barNum <= sysStaff.BarCount) {
                     sysBar = sysStaff.NthBar(barNum);
-                    applied = ApplyOverrideInBar(sysBar, voiceNum, targetPos, objCat, matchText, dxSu, dySu, strictMode);
+                    applied = ApplyOverrideInBar(sysBar, voiceNum, targetPos, endBarNum, endTargetPos, objCat, matchText, dxSu, dySu, rhDxSu, rhDySu, strictMode, claimed);
                 }
             }
+
+            if (applied = True) {
+                appliedCount = appliedCount + 1;
+            } else {
+                missedCount = missedCount + 1;
+            }
         }
-        return True;
+        if (missedCount > 0) {
+            return appliedCount & '/' & ovBars.Length & ' (' & missedCount & ' unmatched)';
+        }
+        return appliedCount & '/' & ovBars.Length;
     }"
 
-    ApplyOverrideInBar "(bar, voiceNum, targetPos, objCat, matchText, dxSu, dySu, strictMode) {
+    ApplyOverrideInBar "(bar, voiceNum, targetPos, endBarNum, endTargetPos, objCat, matchText, dxSu, dySu, rhDxSu, rhDySu, strictMode, claimed) {
         bestObj = null;
         bestScore = 999999;
 
         for each obj in bar {
-            if (MatchesCategory(obj, objCat) and MatchesVoice(obj, voiceNum) and MatchesText(obj, objCat, matchText)) {
+            if (IsClaimed(claimed, obj) = False and MatchesCategory(obj, objCat) and MatchesVoice(obj, voiceNum) and MatchesText(obj, objCat, matchText)) {
                 posDiff = AbsDiff(obj.Position, targetPos);
-                if (posDiff <= 16) {
+                if (posDiff <= 16 and MatchesLineEnd(obj, endBarNum, endTargetPos)) {
                     candScore = posDiff * 10;
+                    if (obj.IsALine and endBarNum > 0 and endTargetPos >= 0) {
+                        candScore = candScore + AbsDiff(obj.EndPosition, endTargetPos) * 10;
+                    }
                     if (MatchesStyleHint(obj, objCat) = False) {
                         candScore = candScore + 5;
                     }
@@ -157,10 +214,37 @@
         if (bestObj != null) {
             bestObj.Dx = bestObj.Dx + dxSu;
             bestObj.Dy = bestObj.Dy + dySu;
+            if (bestObj.IsALine and (rhDxSu != 0 or rhDySu != 0)) {
+                bestObj.RhDx = bestObj.RhDx + rhDxSu;
+                bestObj.RhDy = bestObj.RhDy + rhDySu;
+            }
             if (strictMode = True) {
                 bestObj.UsesMagneticLayout = SuppressDodge;
             }
+            claimed[claimed.Length] = bestObj;
             return True;
+        }
+        return False;
+    }"
+
+    MatchesLineEnd "(obj, endBarNum, endTargetPos) {
+        if (obj.IsALine = False or endBarNum <= 0) {
+            return True;
+        }
+        if (obj.EndBarNumber != endBarNum) {
+            return False;
+        }
+        if (endTargetPos >= 0 and AbsDiff(obj.EndPosition, endTargetPos) > 16) {
+            return False;
+        }
+        return True;
+    }"
+
+    IsClaimed "(claimed, candidate) {
+        for i = 0 to claimed.Length {
+            if (claimed[i] = candidate) {
+                return True;
+            }
         }
         return False;
     }"
@@ -233,6 +317,21 @@
             return False;
         }
         return (Substring(textVal, 0, pLen) = prefixVal);
+    }"
+
+    ContainsText "(haystack, needle) {
+        nLen = Length(needle);
+        hLen = Length(haystack);
+        if (nLen = 0 or hLen < nLen) {
+            return False;
+        }
+        limit = hLen - nLen + 1;
+        for i = 0 to limit {
+            if (Substring(haystack, i, nLen) = needle) {
+                return True;
+            }
+        }
+        return False;
     }"
 
     AbsDiff "(a, b) {

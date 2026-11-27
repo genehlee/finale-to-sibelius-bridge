@@ -89,13 +89,19 @@ def test_extract_manifest_from_document_geometry_breaks_and_overrides() -> None:
     hairpin = next(o for o in overrides if o.category == ObjectCategory.HAIRPIN)
     assert hairpin.measure_number == 1
     assert hairpin.beat_position == 2.0
+    assert hairpin.end_measure_number == 1
+    assert hairpin.end_beat_position == 4.0
     assert hairpin.dx_spaces == 2.0
     assert hairpin.dy_spaces == -2.0
+    assert hairpin.rh_dx_spaces == 0.0
+    assert hairpin.rh_dy_spaces == 0.0
 
     slurs = [o for o in overrides if o.category == ObjectCategory.SLUR]
     assert len(slurs) == 1
     assert slurs[0].measure_number == 1
     assert slurs[0].beat_position == 1.0
+    assert slurs[0].end_measure_number == 1
+    assert slurs[0].end_beat_position == 2.0
     assert slurs[0].dx_spaces == -1.0
     assert slurs[0].dy_spaces == 2.0
 
@@ -142,6 +148,468 @@ def test_extract_and_convert_real_musx_integration(tmp_path: Path) -> None:
     assert manifest.preset_mode == PresetMode.HYBRID
     assert len(manifest.measure_breaks) == 2
     assert len(manifest.object_overrides) == 6
+
+
+def _convert_notation_fixture(tmp_path: Path, change) -> ET.Element:
+    root = ET.fromstring(SAMPLE_ENIGMA_XML)
+    for element in root.iter():
+        element.tag = element.tag.split("}", 1)[-1]
+    root.set("xmlns", "http://www.makemusic.com/2012/finale")
+    change(root)
+    path = write_musx_from_xml(ET.tostring(root), tmp_path / "notation.musx")
+    mxl_path, _ = extract_and_convert(path, tmp_path / "out")
+    with zipfile.ZipFile(mxl_path) as archive:
+        return ET.fromstring(archive.read("notation.musicxml"))
+
+
+def test_export_keeps_ties_on_the_correct_chord_pitch(tmp_path: Path) -> None:
+    def change(root: ET.Element) -> None:
+        for number, kind in [("1", "tieStart"), ("2", "tieEnd")]:
+            entry = root.find(f"./entries/entry[@entnum='{number}']")
+            entry.find("numNotes").text = "2"
+            note = ET.SubElement(entry, "note", id="2")
+            ET.SubElement(note, "harmLev").text = "4"
+            ET.SubElement(note, "harmAlt").text = "0"
+            ET.SubElement(note, kind)
+
+    score = _convert_notation_fixture(tmp_path, change)
+    notes = score.findall("./part/measure[@number='1']/note")[:4]
+    assert [note.findtext("pitch/step") for note in notes] == ["C", "G", "D", "G"]
+    for tag in ("tie", "notations/tied"):
+        assert [[tie.get("type") for tie in note.findall(tag)] for note in notes] == [
+            [], ["start"], [], ["stop"],
+        ]
+
+
+def test_export_keeps_positioned_rest_silent_and_positioned(tmp_path: Path) -> None:
+    def change(root: ET.Element) -> None:
+        entry = root.find("./entries/entry[@entnum='2']")
+        entry.remove(entry.find("isNote"))
+        entry.find("note/harmLev").text = "6"
+
+    score = _convert_notation_fixture(tmp_path, change)
+    notes = score.findall("./part/measure[@number='1']/note")
+    assert len(notes) == 4
+    assert notes[1].find("pitch") is None
+    assert notes[1].findtext("rest/display-step") == "B"
+    assert notes[1].findtext("rest/display-octave") == "4"
+    assert notes[1].findtext("duration") == score.findtext("./part/measure/attributes/divisions")
+    assert notes[2].findtext("pitch/step") == "E"
+
+
+@pytest.mark.parametrize(
+    ("interval", "adjust", "diatonic", "chromatic", "octave"),
+    [(1, 2, "-1", "-2", None), (4, 1, "-4", "-7", None), (8, 2, "-1", "-2", "-1"), (-7, 0, "0", "0", "1")],
+)
+def test_export_keeps_written_key_and_sounding_transposition(
+    tmp_path: Path, interval: int, adjust: int, diatonic: str, chromatic: str, octave: str | None,
+) -> None:
+    def change(root: ET.Element) -> None:
+        staff = root.find("./others/staffSpec")
+        keysig = ET.SubElement(ET.SubElement(staff, "transposition"), "keysig")
+        ET.SubElement(keysig, "interval").text = str(interval)
+        ET.SubElement(keysig, "adjust").text = str(adjust)
+        key = ET.SubElement(root.find("./others/measSpec[@cmper='2']"), "keySig")
+        ET.SubElement(key, "key").text = "253"
+
+    score = _convert_notation_fixture(tmp_path, change)
+    part = score.find("./part")
+    assert [key.text for key in part.findall("./measure/attributes/key/fifths")] == [
+        str(adjust), str(adjust - 3), str(adjust),
+    ]
+    transpose, = part.findall("./measure/attributes/transpose")
+    assert transpose.findtext("diatonic") == diatonic
+    assert transpose.findtext("chromatic") == chromatic
+    assert transpose.findtext("octave-change") == octave
+    if interval == 1:
+        assert part.findtext("./measure/note/pitch/step") == "D"
+
+
+def test_export_emits_slurs_wedges_expression_offsets_and_tuplets(tmp_path: Path) -> None:
+    score = _convert_notation_fixture(tmp_path, lambda _root: None)
+    m1 = score.find("./part/measure[@number='1']")
+    m2 = score.find("./part/measure[@number='2']")
+    assert m1 is not None and m2 is not None
+
+    divisions = int(m1.findtext("attributes/divisions"))
+    assert divisions >= 1
+
+    dyn_dirs = [d for d in m1.findall("direction") if d.find("direction-type/dynamics") is not None]
+    assert len(dyn_dirs) == 1
+    assert dyn_dirs[0].findtext("offset") == str(divisions)
+    assert dyn_dirs[0].findtext("voice") == "1"
+
+    wedges = [
+        (d.find("direction-type/wedge").get("type"), d.findtext("offset"))
+        for d in m1.findall("direction")
+        if d.find("direction-type/wedge") is not None
+    ]
+    assert wedges == [("crescendo", str(2 * divisions)), ("stop", str(4 * divisions))]
+
+    m1_notes = m1.findall("note")
+    assert m1_notes[1].find("notations/slur").attrib == {"type": "start", "number": "1"}
+    assert m1_notes[2].find("notations/slur").attrib == {"type": "stop", "number": "1"}
+
+    m2_notes = m2.findall("note")
+    assert m2_notes[0].find("notations/tuplet").attrib == {"type": "start", "number": "1"}
+    assert m2_notes[2].find("notations/tuplet").attrib == {"type": "stop", "number": "1"}
+
+
+def test_export_scales_divisions_for_subbeat_hairpin_and_emits_dashed_slur_and_octave(tmp_path: Path) -> None:
+    def change(root: ET.Element) -> None:
+        others = root.find("./others")
+        dash = ET.SubElement(others, "smartShape", cmper="90")
+        ET.SubElement(dash, "shapeType").text = "dashSlurUp"
+        ET.SubElement(dash, "entryBased")
+        s_ep = ET.SubElement(ET.SubElement(dash, "startTermSeg"), "endPt")
+        ET.SubElement(s_ep, "inst").text = "1"
+        ET.SubElement(s_ep, "meas").text = "1"
+        ET.SubElement(s_ep, "entryNum").text = "1"
+        e_ep = ET.SubElement(ET.SubElement(dash, "endTermSeg"), "endPt")
+        ET.SubElement(e_ep, "inst").text = "1"
+        ET.SubElement(e_ep, "meas").text = "1"
+        ET.SubElement(e_ep, "entryNum").text = "4"
+
+        octv = ET.SubElement(others, "smartShape", cmper="91")
+        ET.SubElement(octv, "shapeType").text = "octaveUp"
+        os_ep = ET.SubElement(ET.SubElement(octv, "startTermSeg"), "endPt")
+        ET.SubElement(os_ep, "inst").text = "1"
+        ET.SubElement(os_ep, "meas").text = "1"
+        ET.SubElement(os_ep, "edu").text = "256"
+        oe_ep = ET.SubElement(ET.SubElement(octv, "endTermSeg"), "endPt")
+        ET.SubElement(oe_ep, "inst").text = "1"
+        ET.SubElement(oe_ep, "meas").text = "2"
+        ET.SubElement(oe_ep, "edu").text = "1024"
+
+    score = _convert_notation_fixture(tmp_path, change)
+    m1 = score.find("./part/measure[@number='1']")
+    m2 = score.find("./part/measure[@number='2']")
+    divisions = int(m1.findtext("attributes/divisions"))
+    assert divisions % 4 == 0
+
+    m1_notes = m1.findall("note")
+    assert m1_notes[0].find("notations/slur").attrib == {
+        "type": "start",
+        "number": "1",
+        "line-type": "dashed",
+        "placement": "above",
+    }
+    assert m1_notes[1].find("notations/slur").attrib == {"type": "start", "number": "2"}
+    assert m1_notes[2].find("notations/slur").attrib == {"type": "stop", "number": "2"}
+    assert m1_notes[3].find("notations/slur").attrib == {"type": "stop", "number": "1"}
+
+    oct_start = [d for d in m1.findall("direction") if d.find("direction-type/octave-shift") is not None]
+    oct_stop = [d for d in m2.findall("direction") if d.find("direction-type/octave-shift") is not None]
+    assert len(oct_start) == 1 and len(oct_stop) == 1
+    assert oct_start[0].find("direction-type/octave-shift").attrib == {"type": "down", "number": "1", "size": "8"}
+    assert oct_start[0].findtext("offset") == str(divisions // 4)
+    assert oct_stop[0].find("direction-type/octave-shift").attrib == {"type": "stop", "number": "1", "size": "8"}
+    assert oct_stop[0].findtext("offset") == str(divisions)
+
+
+def test_export_preserves_part_accidental_names_trills_articulations_and_right_offsets(tmp_path: Path) -> None:
+    def change(root: ET.Element) -> None:
+        staff = root.find("./others/staffSpec")
+        ET.SubElement(staff, "fullName").text = "54"
+        ET.SubElement(staff, "abbrvName").text = "55"
+        others = root.find("./others")
+        for cmper, tid in [("54", "54"), ("55", "55")]:
+            tb = ET.SubElement(others, "textBlock", cmper=cmper)
+            ET.SubElement(tb, "textID").text = tid
+
+        texts = root.find("./texts")
+        bt_full = ET.SubElement(texts, "blockText", number="54")
+        bt_full.text = "^fontid(9)Trumpet in B^flat()"
+        bt_abbr = ET.SubElement(texts, "blockText", number="55")
+        bt_abbr.text = "^fontid(9)B^flat() Tpt."
+
+        adef_staccatissimo = ET.SubElement(others, "articDef", cmper="4")
+        ET.SubElement(adef_staccatissimo, "charMain").text = "249"
+        adef_fermata = ET.SubElement(others, "articDef", cmper="10")
+        ET.SubElement(adef_fermata, "charMain").text = "85"
+
+        details = root.find("./details")
+        aa1 = ET.SubElement(details, "articAssign", entnum="1", inci="0")
+        ET.SubElement(aa1, "articDef").text = "4"
+        aa2 = ET.SubElement(details, "articAssign", entnum="8", inci="0")
+        ET.SubElement(aa2, "articDef").text = "10"
+
+        trill = ET.SubElement(others, "smartShape", cmper="95")
+        ET.SubElement(trill, "shapeType").text = "trill"
+        ts_ep = ET.SubElement(ET.SubElement(trill, "startTermSeg"), "endPt")
+        ET.SubElement(ts_ep, "inst").text = "1"
+        ET.SubElement(ts_ep, "meas").text = "1"
+        ET.SubElement(ts_ep, "edu").text = "0"
+        te_seg = ET.SubElement(trill, "endTermSeg")
+        te_ep = ET.SubElement(te_seg, "endPt")
+        ET.SubElement(te_ep, "inst").text = "1"
+        ET.SubElement(te_ep, "meas").text = "1"
+        ET.SubElement(te_ep, "edu").text = "2048"
+        te_adj = ET.SubElement(te_seg, "endPtAdj")
+        ET.SubElement(te_adj, "x").text = "12"
+        ET.SubElement(te_adj, "y").text = "-24"
+        ET.SubElement(te_adj, "on")
+
+    score = _convert_notation_fixture(tmp_path, change)
+    sp = score.find("./part-list/score-part")
+    assert sp.findtext("part-name") == "Trumpet in B♭"
+    assert sp.findtext("part-abbreviation") == "B♭ Tpt."
+
+    m1_notes = score.findall("./part/measure[@number='1']/note")
+    assert m1_notes[0].find("notations/articulations/staccatissimo") is not None
+    assert m1_notes[0].find("notations/ornaments/trill-mark") is not None
+    assert m1_notes[0].find("notations/ornaments/wavy-line").attrib == {"type": "start", "number": "1"}
+    assert m1_notes[1].find("notations/ornaments/wavy-line").attrib == {"type": "stop", "number": "1"}
+
+    m3_note = score.find("./part/measure[@number='3']/note")
+    assert m3_note.find("notations/fermata").attrib == {"type": "upright"}
+
+    manifest = PatchManifest.model_validate_json((tmp_path / "out" / "notation_manifest.json").read_text(encoding="utf-8"))
+    trill_ov = next(o for o in manifest.object_overrides if o.category == ObjectCategory.CUSTOM_LINE)
+    assert trill_ov.measure_number == 1
+    assert trill_ov.end_measure_number == 1
+    assert trill_ov.end_beat_position == 2.0
+    assert trill_ov.dx_spaces == 0.0
+    assert trill_ov.rh_dx_spaces == 1.0
+    assert trill_ov.rh_dy_spaces == -2.0
+
+
+def test_export_merges_braced_grand_staff_into_single_part(tmp_path: Path) -> None:
+    def change(root: ET.Element) -> None:
+        others = root.find("./others")
+        details = root.find("./details")
+        entries = root.find("./entries")
+        texts = root.find("./texts")
+
+        s2 = ET.SubElement(others, "staffSpec", cmper="2")
+        ET.SubElement(s2, "defaultClef").text = "3"
+        iu2 = ET.SubElement(others, "instUsed", cmper="0", inci="1")
+        ET.SubElement(iu2, "inst").text = "2"
+
+        clef_opts = ET.SubElement(root.find("./options"), "clefOptions")
+        for idx, ch, adj in [(0, "38", "-10"), (1, "38", "-10"), (2, "38", "-10"), (3, "63", "2")]:
+            cd = ET.SubElement(clef_opts, "clefDef")
+            ET.SubElement(cd, "clefChar").text = ch
+            ET.SubElement(cd, "adjust").text = adj
+
+        tb = ET.SubElement(others, "textBlock", cmper="94")
+        ET.SubElement(tb, "textID").text = "94"
+        bt = ET.SubElement(texts, "blockText", number="94")
+        bt.text = "^fontid(9)Piano"
+
+        sg = ET.SubElement(details, "staffGroup", cmper1="0", cmper2="1")
+        ET.SubElement(sg, "startInst").text = "1"
+        ET.SubElement(sg, "endInst").text = "2"
+        ET.SubElement(sg, "startMeas").text = "1"
+        ET.SubElement(sg, "endMeas").text = "32767"
+        ET.SubElement(sg, "fullID").text = "94"
+        br = ET.SubElement(sg, "bracket")
+        ET.SubElement(br, "id").text = "3"
+
+        fr = ET.SubElement(others, "frameSpec", cmper="10", inci="0")
+        ET.SubElement(fr, "startEntry").text = "20"
+        ET.SubElement(fr, "endEntry").text = "20"
+        gf = ET.SubElement(details, "gfhold", cmper1="2", cmper2="1")
+        ET.SubElement(gf, "clefID").text = "3"
+        ET.SubElement(gf, "frame1").text = "10"
+
+        e20 = ET.SubElement(entries, "entry", entnum="20", prev="0", next="0")
+        ET.SubElement(e20, "dura").text = "4096"
+        ET.SubElement(e20, "numNotes").text = "1"
+        ET.SubElement(e20, "isValid")
+        ET.SubElement(e20, "isNote")
+        n = ET.SubElement(e20, "note", id="1")
+        ET.SubElement(n, "harmLev").text = "-7"
+        ET.SubElement(n, "harmAlt").text = "0"
+
+    score = _convert_notation_fixture(tmp_path, change)
+    assert len(score.findall("./part")) == 1
+    assert score.findall("./part-list/part-group") == []
+    assert score.findtext("./part-list/score-part/part-name") == "Piano"
+    m1 = score.find("./part/measure[@number='1']")
+    assert m1.findtext("attributes/staves") == "2"
+    clefs = m1.findall("attributes/clef")
+    assert [(c.get("number"), c.findtext("sign")) for c in clefs] == [("1", "G"), ("2", "F")]
+    assert m1.find("backup/duration") is not None
+    assert {n.findtext("staff") for n in m1.findall("note")} == {"1", "2"}
+    lh_note = next(n for n in m1.findall("note") if n.findtext("staff") == "2")
+    assert lh_note.findtext("voice") == "5"
+
+
+def test_export_preserves_explicit_accidentals_hidden_entries_and_grace_isolation(tmp_path: Path) -> None:
+    def change(root: ET.Element) -> None:
+        entries = root.find("./entries")
+        e1 = root.find("./entries/entry[@entnum='1']")
+        e1.attrib["prev"] = "99"
+        e1.find("dura").text = "512"
+        ET.SubElement(e1, "beam")
+        e2 = root.find("./entries/entry[@entnum='2']")
+        e2.find("dura").text = "512"
+        ET.SubElement(e2.find("note"), "showAcci")
+        ET.SubElement(e2.find("note"), "parenAcci")
+        ET.SubElement(e3 := root.find("./entries/entry[@entnum='3']"), "ignore")
+
+        grace = ET.Element("entry", entnum="99", prev="0", next="1")
+        ET.SubElement(grace, "dura").text = "512"
+        ET.SubElement(grace, "numNotes").text = "1"
+        ET.SubElement(grace, "isValid")
+        ET.SubElement(grace, "isNote")
+        ET.SubElement(grace, "graceNote")
+        ET.SubElement(grace, "slashGrace")
+        gn = ET.SubElement(grace, "note", id="1")
+        ET.SubElement(gn, "harmLev").text = "1"
+        ET.SubElement(gn, "harmAlt").text = "1"
+        entries.insert(0, grace)
+
+        fs1 = root.find("./others/frameSpec[@cmper='1']")
+        fs1.find("startEntry").text = "99"
+
+    score = _convert_notation_fixture(tmp_path, change)
+    m1_notes = score.findall("./part/measure[@number='1']/note")
+    assert len(m1_notes) == 5
+    assert m1_notes[0].find("grace").attrib == {"slash": "yes"}
+    assert m1_notes[0].findall("beam") == []
+    assert [(b.get("number"), b.text) for b in m1_notes[1].findall("beam")] == [("1", "begin")]
+    assert [(b.get("number"), b.text) for b in m1_notes[2].findall("beam")] == [("1", "end")]
+    acc = m1_notes[2].find("accidental")
+    assert acc is not None and acc.text == "natural" and acc.get("parentheses") == "yes"
+    assert m1_notes[3].get("print-object") == "no"
+
+
+def test_export_parses_engraver_metronome_and_extracts_spacing_indents(tmp_path: Path) -> None:
+    def change(root: ET.Element) -> None:
+        pf = root.find("./options/pageFormatOptions/pageFormatScore")
+        ET.SubElement(pf, "facingPages")
+        ET.SubElement(pf, "rightPageMarginLeft").text = "216"
+        ET.SubElement(pf, "rightPageMarginRight").text = "-180"
+        ET.SubElement(pf, "differentFirstSysMargin")
+        ET.SubElement(pf, "firstSysMarginLeft").text = "144"
+        ET.SubElement(pf, "sysMarginLeft").text = "24"
+
+        iu1 = root.find("./others/instUsed[@cmper='0']")
+        ET.SubElement(iu1, "distFromTop").text = "0"
+        iu2 = ET.SubElement(root.find("./others"), "instUsed", cmper="0", inci="1")
+        ET.SubElement(iu2, "inst").text = "1"
+        ET.SubElement(iu2, "distFromTop").text = "-288"
+
+        t2 = root.find("./texts/expression[@number='2']")
+        t2.text = "^fontTxt(Times New Roman,4096)Allegro  ^fontMus(EngraverTextT,8191){m h = c 80}"
+
+    score = _convert_notation_fixture(tmp_path, change)
+    m2 = score.find("./part/measure[@number='2']")
+    tempo_dir = next(d for d in m2.findall("direction") if d.find("direction-type/metronome") is not None)
+    assert tempo_dir.findtext("direction-type/words") == "Allegro"
+    assert tempo_dir.findtext("direction-type/metronome/beat-unit") == "half"
+    assert tempo_dir.findtext("direction-type/metronome/per-minute") == "80"
+    assert tempo_dir.find("sound").get("tempo") == "160"
+
+    manifest = PatchManifest.model_validate_json((tmp_path / "out" / "notation_manifest.json").read_text(encoding="utf-8"))
+    geom = manifest.page_geometry
+    assert geom.first_system_indent_mm == evpu_to_mm(144.0)
+    assert geom.subsequent_system_indent_mm == evpu_to_mm(24.0)
+    assert geom.spaces_between_staves == 8.0
+    assert geom.right_page_left_margin_spaces is not None
+    assert geom.right_page_right_margin_spaces is not None
+
+
+def test_export_preserves_glissando_percussion_notehead_stems_and_empty_staff(tmp_path: Path) -> None:
+    def change(root: ET.Element) -> None:
+        others = root.find("./others")
+        details = root.find("./details")
+        staff1 = root.find("./others/staffSpec")
+        ET.SubElement(staff1, "instUuid").text = "2575136d-9927-47bd-a727-f554c169257e"
+
+        s2 = ET.SubElement(others, "staffSpec", cmper="2")
+        ET.SubElement(s2, "instUuid").text = "69e76d62-3913-4e4a-bb6f-6c05be22abf8"
+        ks = ET.SubElement(ET.SubElement(s2, "transposition"), "keysig")
+        ET.SubElement(ks, "interval").text = "1"
+        ET.SubElement(ks, "adjust").text = "2"
+
+        s3 = ET.SubElement(others, "staffSpec", cmper="3")
+        ET.SubElement(s3, "instUuid").text = "9579d8ec-cd47-4486-8129-3e3d938ddfd9"
+        ET.SubElement(s3, "notationStyle").text = "percussion"
+
+        iu2 = ET.SubElement(others, "instUsed", cmper="0", inci="1")
+        ET.SubElement(iu2, "inst").text = "2"
+        iu3 = ET.SubElement(others, "instUsed", cmper="0", inci="2")
+        ET.SubElement(iu3, "inst").text = "3"
+
+        gliss = ET.SubElement(others, "smartShape", cmper="96")
+        ET.SubElement(gliss, "shapeType").text = "glissando"
+        gs_ep = ET.SubElement(ET.SubElement(gliss, "startTermSeg"), "endPt")
+        ET.SubElement(gs_ep, "inst").text = "1"
+        ET.SubElement(gs_ep, "meas").text = "1"
+        ET.SubElement(gs_ep, "entryNum").text = "1"
+        ge_ep = ET.SubElement(ET.SubElement(gliss, "endTermSeg"), "endPt")
+        ET.SubElement(ge_ep, "inst").text = "1"
+        ET.SubElement(ge_ep, "meas").text = "1"
+        ET.SubElement(ge_ep, "entryNum").text = "2"
+
+        e1 = root.find("./entries/entry[@entnum='1']")
+        ET.SubElement(e1, "upStem")
+        es = ET.SubElement(details, "entrySize", entnum="2")
+        ET.SubElement(es, "percent").text = "60"
+        na = ET.SubElement(details, "noteAlter", entnum="3", inci="0")
+        ET.SubElement(na, "noteID").text = "1"
+        ET.SubElement(na, "altNhead").text = "119"
+
+        pr = ET.SubElement(others, "playbackRoute", cmper="3")
+        ET.SubElement(pr, "percMapRefID").text = "1"
+        pinfo = ET.SubElement(others, "percussionNoteInfo", cmper="1", inci="0")
+        ET.SubElement(pinfo, "percNoteType").text = "13"
+        ET.SubElement(pinfo, "harmLev").text = "3"
+        ET.SubElement(pinfo, "closedNotehead").text = "120"
+        ET.SubElement(pinfo, "halfNotehead").text = "120"
+        ET.SubElement(pinfo, "wholeNotehead").text = "120"
+        ET.SubElement(pinfo, "dwholeNotehead").text = "120"
+
+        fr3 = ET.SubElement(others, "frameSpec", cmper="20", inci="0")
+        ET.SubElement(fr3, "startEntry").text = "30"
+        ET.SubElement(fr3, "endEntry").text = "30"
+        gf3 = ET.SubElement(details, "gfhold", cmper1="3", cmper2="1")
+        ET.SubElement(gf3, "clefID").text = "0"
+        ET.SubElement(gf3, "frame1").text = "20"
+        e30 = ET.SubElement(root.find("./entries"), "entry", entnum="30", prev="0", next="0")
+        ET.SubElement(e30, "dura").text = "4096"
+        ET.SubElement(e30, "numNotes").text = "1"
+        ET.SubElement(e30, "isValid")
+        ET.SubElement(e30, "isNote")
+        n30 = ET.SubElement(e30, "note", id="1")
+        ET.SubElement(n30, "harmLev").text = "0"
+        ET.SubElement(n30, "harmAlt").text = "0"
+        pcode = ET.SubElement(details, "percussionNoteCode", entnum="30", inci="0")
+        ET.SubElement(pcode, "noteID").text = "1"
+        ET.SubElement(pcode, "noteCode").text = "0"
+
+    score = _convert_notation_fixture(tmp_path, change)
+    assert [sp.findtext("part-name") for sp in score.findall("./part-list/score-part")] == [
+        "Flute",
+        "Trumpet in B♭",
+        "Tambourine",
+    ]
+    assert [sp.findtext("score-instrument/instrument-sound") for sp in score.findall("./part-list/score-part")] == [
+        "wind.flutes.flute",
+        "brass.trumpet.bflat",
+        "drum.tambourine",
+    ]
+
+    p1_notes = score.findall("./part[@id='P1']/measure[@number='1']/note")
+    assert p1_notes[0].findtext("stem") == "up"
+    assert p1_notes[0].find("notations/slide").attrib == {"type": "start", "number": "1"}
+    assert p1_notes[1].find("notations/slide").attrib == {"type": "stop", "number": "1"}
+    assert p1_notes[1].find("type").get("size") == "cue"
+    assert p1_notes[2].findtext("notehead") == "diamond"
+
+    p2_m1 = score.find("./part[@id='P2']/measure[@number='1']")
+    assert p2_m1.findtext("attributes/key/fifths") == "2"
+    assert p2_m1.findtext("attributes/transpose/diatonic") == "-1"
+    assert p2_m1.findtext("attributes/transpose/chromatic") == "-2"
+    assert p2_m1.find("note/rest").get("measure") == "yes"
+
+    p3_m1 = score.find("./part[@id='P3']/measure[@number='1']")
+    assert p3_m1.findtext("attributes/clef/sign") == "percussion"
+    assert p3_m1.find("note/unpitched") is not None
+    assert p3_m1.findtext("note/notehead") == "x"
 
 
 @pytest.mark.parametrize("field", ["measure_number", "staff_index", "voice_index"])
