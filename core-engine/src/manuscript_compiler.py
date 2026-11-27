@@ -182,6 +182,11 @@ def compile_manifest_to_plg(
         if geom.spaces_between_staves is not None
         else -1.0
     )
+    system_spaces = (
+        geom.spaces_between_systems
+        if geom.spaces_between_systems is not None
+        else -1.0
+    )
     replacements = {
         "{{SCORE_NAME_EXPR}}": _ms_string_expr(Path(manifest.source_filename).stem),
         "{{PRESET_MODE_EXPR}}": _ms_string_expr(manifest.preset_mode.value),
@@ -198,6 +203,7 @@ def compile_manifest_to_plg(
         "{{FIRST_SYSTEM_INDENT_MM}}": _format_num(first_indent_mm),
         "{{SUBSEQUENT_SYSTEM_INDENT_MM}}": _format_num(sub_indent_mm),
         "{{SPACES_BETWEEN_STAVES}}": _format_num(stave_spaces),
+        "{{SPACES_BETWEEN_SYSTEMS}}": _format_num(system_spaces),
         "{{BREAK_RECORDS_BLOCK}}": "\n".join(break_lines),
         "{{OVERRIDE_RECORDS_BLOCK}}": "\n".join(override_lines),
     }

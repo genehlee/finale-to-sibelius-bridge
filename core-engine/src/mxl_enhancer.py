@@ -23,10 +23,17 @@ from lxml import etree
 
 from instrument_data import instrument_info
 from notation_extras import (
+    KeyWrapOverride,
     apply_chord_symbols,
+    apply_chorus_section_lyrics,
+    apply_chromatic_transpositions,
     apply_cross_staff,
+    apply_key_wrap_overrides,
+    apply_mid_measure_clefs,
     apply_pickup_measures,
+    apply_repeat_ending_texts,
     apply_repeat_jumps_and_symbols,
+    apply_time_signatures_and_barlines,
 )
 
 _EDU_PER_QUARTER = 1024
@@ -1442,9 +1449,15 @@ def enhance_musicxml_tree(
     locations: Dict[int, Tuple[EntryLocation, ...]],
     entry_beats: Dict[Tuple[int, int, int, int], float],
     note_by_part_entry: Dict[Tuple[str, int], Tuple[int, etree._Element]],
+    composite_timesigs: Optional[Dict[int, List[Tuple[str, int]]]] = None,
+    key_wrap_overrides: Optional[Dict[int, List[KeyWrapOverride]]] = None,
 ) -> None:
     root = tree.getroot()
+    apply_key_wrap_overrides(root, doc, key_wrap_overrides or {})
+    apply_chromatic_transpositions(root, doc)
     _apply_octave_clefs(root, doc)
+    apply_time_signatures_and_barlines(root, doc, composite_timesigs or {})
+    apply_mid_measure_clefs(root, doc)
     _add_empty_staves(root, doc)
     parts = root.findall("part")
     part_ids = [p.attrib["id"] for p in parts]
@@ -1499,6 +1512,8 @@ def enhance_musicxml_tree(
     _apply_note_alters(doc, locations, note_by_part_entry)
     _apply_percussion(doc, locations, note_by_part_entry)
     _apply_tuplet_notations(doc, locations, note_by_part_entry)
+    apply_chorus_section_lyrics(doc, note_by_part_entry)
+    apply_repeat_ending_texts(root, doc)
     _enhance_part_names(root, doc)
     _enhance_metronomes(root, doc)
     apply_repeat_jumps_and_symbols(root, doc)

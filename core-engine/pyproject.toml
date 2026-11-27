@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "f2s-engine"
-version = "0.3.0"
+version = "0.4.0"
 description = "Standalone .musx to Sibelius layout-preserving patch engine"
 requires-python = ">=3.12"
 dependencies = [

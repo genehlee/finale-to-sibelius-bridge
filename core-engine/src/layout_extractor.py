@@ -36,7 +36,11 @@ from finale_file_parser.enigma.pitch import (
 from lxml import etree
 
 from mxl_enhancer import enhance_musicxml_tree
-from notation_extras import compute_entry_beat_offsets_with_v2, split_voice2_document
+from notation_extras import (
+    compute_entry_beat_offsets_with_v2,
+    prepare_export_safety,
+    split_voice2_document,
+)
 from finale_file_parser.enigma.models import CorruptScoreError
 from finale_file_parser.enigma.text import plain_text
 from finale_file_parser.enigma.to_ir import RESERVED_STAFF, build_score
@@ -334,6 +338,7 @@ def _extract_page_geometry(
     right_page_right: Optional[float] = None
     first_indent_mm: Optional[float] = None
     sub_indent_mm: Optional[float] = None
+    spaces_between_systems: Optional[float] = None
     if score_fmt is not None:
         if _record_flag(score_fmt, "facingPages"):
             if "rightPageMarginLeft" in score_fmt.fields:
@@ -348,6 +353,14 @@ def _extract_page_geometry(
             val = _record_int(score_fmt, "sysMarginLeft", -1)
             if val >= 0:
                 sub_indent_mm = evpu_to_mm(val * (page_pct / 100.0))
+        if any(k in score_fmt.fields for k in ("sysDistanceBetween", "sysMarginTop", "sysMarginBottom")):
+            sys_dist = abs(_record_int(score_fmt, "sysDistanceBetween", 0))
+            sys_top = abs(_record_int(score_fmt, "sysMarginTop", 0))
+            sys_bot_raw = abs(_record_int(score_fmt, "sysMarginBottom", 0))
+            sys_bot = max(0, sys_bot_raw - int(EVPU_PER_SPACE * STANDARD_STAFF_SPACES))
+            total_sys_evpu = sys_dist + sys_top + sys_bot
+            if total_sys_evpu > 0:
+                spaces_between_systems = round(total_sys_evpu / EVPU_PER_SPACE, 4)
 
     dist_values: List[int] = []
     for rec in doc.others.of_tag("instUsed"):
@@ -377,6 +390,7 @@ def _extract_page_geometry(
         first_system_indent_mm=first_indent_mm,
         subsequent_system_indent_mm=sub_indent_mm,
         spaces_between_staves=spaces_between_staves,
+        spaces_between_systems=spaces_between_systems,
     )
 
 
@@ -1326,6 +1340,113 @@ def _note_records_for_entry(record: Record) -> Tuple[Record, ...]:
     return ()
 
 
+def _compute_beams_with_sec_and_hooks(
+    entries: List[Tuple[int, EntryLocation]],
+    indices: List[int],
+    records: Dict[int, Record],
+    rests: dict[int, Note],
+) -> List[Tuple[object, ...]]:
+    from finale_file_parser.ir import Beam as IrBeam
+
+    beamed_notes = []
+    sec_breaks = []
+    written_durs = []
+    for idx in indices:
+        entnum, _ = entries[idx]
+        rec = records[entnum]
+        parsed = read_entry(rec)
+        w_dur = Fraction(parsed.duration.edu, 4096)
+        beamed_notes.append(
+            BeamedNote(
+                written_duration=w_dur,
+                dots=parsed.duration.dots,
+                is_rest=(parsed.is_rest or entnum in rests),
+                starts_group="beam" in rec.fields,
+            )
+        )
+        sec_breaks.append("secBeam" in rec.fields)
+        written_durs.append(w_dur)
+
+    base_beams = beams_for(beamed_notes)
+    has_sec = any(sec_breaks)
+    has_mid_hook = any(
+        any(b.type == "backward hook" for b in b_tuple) and pos + 1 < len(base_beams) and base_beams[pos + 1]
+        for pos, b_tuple in enumerate(base_beams)
+    )
+    if not has_sec and not has_mid_hook:
+        return base_beams
+
+    # Recompute runs cleanly when secBeam or mid-group hooks appear
+    out: List[List[IrBeam]] = [[] for _ in indices]
+    # Primary beam groups match level 1 runs in base_beams
+    groups: List[List[int]] = []
+    cur_group: List[int] = []
+    for pos, b_tuple in enumerate(base_beams):
+        lvl1 = next((b.type for b in b_tuple if b.number == 1), None)
+        if lvl1 == "begin":
+            cur_group = [pos]
+            groups.append(cur_group)
+        elif lvl1 in ("continue", "end"):
+            if cur_group:
+                cur_group.append(pos)
+            if lvl1 == "end":
+                cur_group = []
+
+    for grp in groups:
+        if len(grp) < 2:
+            continue
+        # Copy level 1 beams
+        for k, pos in enumerate(grp):
+            out[pos].append(IrBeam(number=1, type="begin" if k == 0 else ("end" if k == len(grp) - 1 else "continue")))
+
+        # Cumulative written offsets from start of primary beam group
+        rel_offsets: List[Fraction] = []
+        acc = Fraction(0)
+        for pos in grp:
+            rel_offsets.append(acc)
+            acc += written_durs[pos]
+
+        # Secondary levels (2+) from base_beams max level
+        levels_in_grp = [max((b.number for b in base_beams[pos]), default=1) for pos in grp]
+        max_lvl = max(levels_in_grp)
+        for lvl in range(2, max_lvl + 1):
+            # Split into consecutive runs where levels_in_grp[k] >= lvl, breaking at sec_breaks
+            runs: List[List[int]] = []
+            cur_run: List[int] = []
+            for k, pos in enumerate(grp):
+                if levels_in_grp[k] >= lvl:
+                    if sec_breaks[pos] and cur_run:
+                        runs.append(cur_run)
+                        cur_run = []
+                    cur_run.append(k)
+                else:
+                    if cur_run:
+                        runs.append(cur_run)
+                        cur_run = []
+            if cur_run:
+                runs.append(cur_run)
+
+            for run in runs:
+                if len(run) >= 2:
+                    for j, k in enumerate(run):
+                        b_type = "begin" if j == 0 else ("end" if j == len(run) - 1 else "continue")
+                        out[grp[k]].append(IrBeam(number=lvl, type=b_type))
+                else:
+                    k = run[0]
+                    pos = grp[k]
+                    if k == 0:
+                        hook = "forward hook"
+                    elif k == len(grp) - 1:
+                        hook = "backward hook"
+                    else:
+                        # Rhythmic subdivision alignment: if note begins an aligned pair with next note
+                        note_dur = written_durs[pos]
+                        hook = "forward hook" if (rel_offsets[k] % (note_dur * 2)) == 0 else "backward hook"
+                    out[pos].append(IrBeam(number=lvl, type=hook))
+
+    return [tuple(b_list) for b_list in out]
+
+
 def _recompute_grace_and_principal_beams(
     entries: List[Tuple[int, EntryLocation]],
     events: List[List[etree._Element]],
@@ -1334,7 +1455,12 @@ def _recompute_grace_and_principal_beams(
     slash_flagged_grace: bool,
 ) -> None:
     has_grace = any("graceNote" in records[entnum].fields for entnum, _ in entries)
-    if not has_grace:
+    has_sec = any("secBeam" in records[entnum].fields for entnum, _ in entries)
+    has_hook = any(
+        any(b.text == "backward hook" for b in ev[0].findall("beam"))
+        for ev in events
+    )
+    if not has_grace and not has_sec and not has_hook:
         return
 
     principal_indices: List[int] = []
@@ -1364,7 +1490,7 @@ def _recompute_grace_and_principal_beams(
         )
 
     if principal_indices:
-        p_beams = beams_for([_to_beamed(idx) for idx in principal_indices])
+        p_beams = _compute_beams_with_sec_and_hooks(entries, principal_indices, records, rests)
         for idx, b_list in zip(principal_indices, p_beams, strict=True):
             _set_note_beams(events[idx][0], b_list)
 
@@ -1588,12 +1714,13 @@ def _export_musicxml(doc: EnigmaDocument) -> bytes:
         for entnum in [field_int(rec.attrs.get("entnum"))]
         if entnum is not None
     }
-    v1_doc, v2_doc, v2_segments = split_voice2_document(doc)
+    safe_doc, composite_timesigs, key_wrap_overrides = prepare_export_safety(doc)
+    v1_doc, v2_doc, v2_segments = split_voice2_document(safe_doc)
     export_doc = _sanitize_positioned_rests_for_export(v1_doc, rests)
     xml = to_musicxml(build_score(export_doc))
     transpositions = {
         f"P{record.attrs['cmper']}": read_transposition(record)
-        for record in doc.others.of_tag("staffSpec") if _is_score_record(record)
+        for record in safe_doc.others.of_tag("staffSpec") if _is_score_record(record)
     }
     v1_locations = locate_entries(v1_doc)
     sources: dict[tuple[str, str, str], list[tuple[int, EntryLocation]]] = defaultdict(list)
@@ -1658,6 +1785,8 @@ def _export_musicxml(doc: EnigmaDocument) -> bytes:
         all_locations,
         _entry_beat_offsets(doc),
         note_by_part_entry,
+        composite_timesigs=composite_timesigs,
+        key_wrap_overrides=key_wrap_overrides,
     )
     etree.indent(tree, space="  ")
     return etree.tostring(tree, encoding="UTF-8", xml_declaration=True) + b"\n"

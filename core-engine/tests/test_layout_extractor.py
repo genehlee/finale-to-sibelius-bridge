@@ -804,6 +804,220 @@ def test_export_preserves_cross_staff_and_chord_symbols(tmp_path: Path) -> None:
     assert harmony.findtext("staff") == "1"
 
 
+def _assert_musicxml_ordering(score: ET.Element) -> None:
+    note_order = [
+        "grace", "cue", "chord", "pitch", "rest", "duration", "tie",
+        "instrument", "footnote", "level", "voice", "type", "dot",
+        "accidental", "time-modification", "stem", "notehead", "notehead-text",
+        "staff", "beam", "notations", "lyric",
+    ]
+    notations_order = [
+        "tied", "slur", "tuplet", "glissando", "slide", "ornaments",
+        "technical", "articulations", "dynamics", "fermata", "arpeggiate",
+    ]
+    attrs_order = ["divisions", "key", "time", "staves", "part-symbol", "instruments", "clef", "staff-details", "transpose"]
+    for note in score.findall(".//note"):
+        ranks = [note_order.index(c.tag) for c in note if c.tag in note_order]
+        assert ranks == sorted(ranks), f"Out-of-order <note> children: {[c.tag for c in note]}"
+        for notations in note.findall("notations"):
+            nranks = [notations_order.index(c.tag) for c in notations if c.tag in notations_order]
+            assert nranks == sorted(nranks), f"Out-of-order <notations> children: {[c.tag for c in notations]}"
+    for attrs in score.findall(".//attributes"):
+        aranks = [attrs_order.index(c.tag) for c in attrs if c.tag in attrs_order]
+        assert aranks == sorted(aranks), f"Out-of-order <attributes> children: {[c.tag for c in attrs]}"
+
+
+def test_export_preserves_secbeam_forward_hooks_and_mid_measure_clefs(tmp_path: Path) -> None:
+    def change(root: ET.Element) -> None:
+        others = root.find("./others")
+        details = root.find("./details")
+        entries = root.find("./entries")
+
+        # Measure 1: [8th, 16th, dotted-8th] (mid-group forward hook) then 4 sixteenths with secBeam on 3rd
+        # Keep total = 4096 EDU (512 + 256 + 768 + 4*256 + 1536 = 4096)
+        for num in ("1", "2", "3", "4"):
+            entries.remove(root.find(f"./entries/entry[@entnum='{num}']"))
+        seq = [
+            ("1", 512, True, False),
+            ("2", 256, False, False),
+            ("3", 768, False, False),
+            ("4", 256, True, False),
+            ("40", 256, False, False),
+            ("41", 256, False, True),
+            ("42", 256, False, False),
+            ("43", 1536, False, False),
+        ]
+        for idx, (ent, dura, starts, sec) in enumerate(seq):
+            prev_e = seq[idx - 1][0] if idx > 0 else "0"
+            next_e = seq[idx + 1][0] if idx + 1 < len(seq) else "0"
+            e = ET.SubElement(entries, "entry", entnum=ent, prev=prev_e, next=next_e)
+            ET.SubElement(e, "dura").text = str(dura)
+            ET.SubElement(e, "numNotes").text = "1"
+            ET.SubElement(e, "isValid")
+            ET.SubElement(e, "isNote")
+            if starts:
+                ET.SubElement(e, "beam")
+            if sec:
+                ET.SubElement(e, "secBeam")
+            n = ET.SubElement(e, "note", id="1")
+            ET.SubElement(n, "harmLev").text = str(idx % 5)
+            ET.SubElement(n, "harmAlt").text = "0"
+        root.find("./others/frameSpec[@cmper='1']/endEntry").text = "43"
+
+        # Mid-measure clef change on m1 at xEduPos=2048 -> bass clef (index 1)
+        clef_opts = ET.SubElement(root.find("./options"), "clefOptions")
+        for ch, adj in [(38, -10), (63, 2)]:
+            cd = ET.SubElement(clef_opts, "clefDef")
+            ET.SubElement(cd, "clefChar").text = str(ch)
+            ET.SubElement(cd, "adjust").text = str(adj)
+        cl = ET.SubElement(others, "clefList", cmper="5", inci="0")
+        ET.SubElement(cl, "clef").text = "1"
+        ET.SubElement(cl, "xEduPos").text = "2048"
+        gf1 = details.find("./gfhold[@cmper1='1'][@cmper2='1']")
+        ET.SubElement(gf1, "clefListID").text = "5"
+
+    score = _convert_notation_fixture(tmp_path, change)
+    _assert_musicxml_ordering(score)
+    m1 = score.find("./part/measure[@number='1']")
+    m1_notes = m1.findall("note")
+    # 2nd note (16th in [8th, 16th, dotted-8th]) gets forward hook
+    b2_lvl2 = next(b.text for b in m1_notes[1].findall("beam") if b.get("number") == "2")
+    assert b2_lvl2 == "forward hook"
+    # 4 sixteenths (indices 3,4,5,6) split level-2 beam at index 5 (secBeam)
+    assert [next(b.text for b in m1_notes[i].findall("beam") if b.get("number") == "2") for i in (3, 4, 5, 6)] == [
+        "begin", "end", "begin", "end"
+    ]
+    mid_clefs = [c for c in m1.findall("attributes/clef") if c.findtext("sign") == "F"]
+    assert len(mid_clefs) == 1
+    assert mid_clefs[0].findtext("line") == "4"
+
+
+def test_export_preserves_composite_display_abbreviated_timesigs_and_barlines(tmp_path: Path) -> None:
+    def change(root: ET.Element) -> None:
+        others = root.find("./others")
+        # timeUpper 10 -> 2+3; timeLower 10 -> 512 (8th)
+        tu = ET.SubElement(others, "timeUpper", cmper="10")
+        for val, start in [(2, True), (3, False)]:
+            d = ET.SubElement(tu, "tudata")
+            ET.SubElement(d, "integer").text = str(val)
+            if start:
+                ET.SubElement(d, "startGroup")
+        tl = ET.SubElement(others, "timeLower", cmper="10")
+        tld = ET.SubElement(tl, "tldata")
+        ET.SubElement(tld, "integer").text = "512"
+        ET.SubElement(tld, "startGroup")
+
+        ms1 = others.find("./measSpec[@cmper='1']")
+        ms1.find("beats").text = "10"
+        ms1.find("divbeat").text = "10"
+        ET.SubElement(ms1, "altNumTsig")
+        ET.SubElement(ms1, "altDenTsig")
+
+        ms2 = others.find("./measSpec[@cmper='2']")
+        ET.SubElement(ms2, "useDisplayTimesig")
+        ET.SubElement(ms2, "dispBeats").text = "2"
+        ET.SubElement(ms2, "dispDivbeat").text = "2048"
+        ET.SubElement(ms2, "abbrvTime")
+
+        ms3 = others.find("./measSpec[@cmper='3']")
+        ET.SubElement(ms3, "abbrvTime")
+        ET.SubElement(ms3, "barline").text = "dash"
+
+    score = _convert_notation_fixture(tmp_path, change)
+    _assert_musicxml_ordering(score)
+    m1 = score.find("./part/measure[@number='1']")
+    assert m1.findtext("attributes/time/beats") == "2+3"
+    assert m1.findtext("attributes/time/beat-type") == "8"
+
+    m2 = score.find("./part/measure[@number='2']")
+    assert m2.find("attributes/time").get("symbol") == "cut"
+    assert m2.findtext("attributes/time/beats") == "2"
+    assert m2.findtext("attributes/time/beat-type") == "2"
+
+    m3 = score.find("./part/measure[@number='3']")
+    assert m3.find("attributes/time").get("symbol") == "common"
+    assert m3.findtext("barline[@location='right']/bar-style") == "dashed"
+
+
+def test_export_preserves_chromatic_transposition_key_wrap_chorus_lyrics_and_repeat_ending(tmp_path: Path) -> None:
+    def change(root: ET.Element) -> None:
+        others = root.find("./others")
+        details = root.find("./details")
+        entries = root.find("./entries")
+        texts = root.find("./texts")
+
+        # Staff 1: chromatic transposition up minor 3rd (diatonic=2, alteration=-1)
+        s1 = others.find("./staffSpec[@cmper='1']")
+        tr1 = ET.SubElement(s1, "transposition")
+        ch1 = ET.SubElement(tr1, "chromatic")
+        ET.SubElement(ch1, "diatonic").text = "2"
+        ET.SubElement(ch1, "alteration").text = "-1"
+
+        # Staff 2: Bb Trumpet (interval=1, adjust=2) in Concert F# major (fifths=6 -> raw +8, wrapped to -4 Db major)
+        ms1 = others.find("./measSpec[@cmper='1']")
+        ks = ET.SubElement(ms1, "keySig")
+        ET.SubElement(ks, "key").text = "6"
+        s2 = ET.SubElement(others, "staffSpec", cmper="2")
+        ks2 = ET.SubElement(ET.SubElement(s2, "transposition"), "keysig")
+        ET.SubElement(ks2, "interval").text = "1"
+        ET.SubElement(ks2, "adjust").text = "2"
+        iu2 = ET.SubElement(others, "instUsed", cmper="0", inci="1")
+        ET.SubElement(iu2, "inst").text = "2"
+        fr = ET.SubElement(others, "frameSpec", cmper="10", inci="0")
+        ET.SubElement(fr, "startEntry").text = "20"
+        ET.SubElement(fr, "endEntry").text = "20"
+        gf2 = ET.SubElement(details, "gfhold", cmper1="2", cmper2="1")
+        ET.SubElement(gf2, "clefID").text = "0"
+        ET.SubElement(gf2, "frame1").text = "10"
+        e20 = ET.SubElement(entries, "entry", entnum="20", prev="0", next="0")
+        ET.SubElement(e20, "dura").text = "4096"
+        ET.SubElement(e20, "numNotes").text = "1"
+        ET.SubElement(e20, "isValid")
+        ET.SubElement(e20, "isNote")
+        n20 = ET.SubElement(e20, "note", id="1")
+        ET.SubElement(n20, "harmLev").text = "0"
+        ET.SubElement(n20, "harmAlt").text = "0"
+
+        # Verse 1 + Chorus 1 on entry 1
+        ET.SubElement(texts, "verse", number="1").text = "La"
+        ET.SubElement(texts, "chorus", number="1").text = "Oh"
+        lv = ET.SubElement(details, "lyrDataVerse", entnum="1", inci="0")
+        ET.SubElement(lv, "lyricNumber").text = "1"
+        ET.SubElement(lv, "syll").text = "1"
+        lc = ET.SubElement(details, "lyrDataChorus", entnum="1", inci="0")
+        ET.SubElement(lc, "lyricNumber").text = "1"
+        ET.SubElement(lc, "syll").text = "1"
+
+        # Repeat ending with custom text "1.-3." on measure 3
+        ET.SubElement(others, "repeatEndingStart", cmper="3")
+        pl = ET.SubElement(others, "repeatPassList", cmper="3")
+        ET.SubElement(pl, "act").text = "1"
+        ET.SubElement(others.find("./measSpec[@cmper='3']"), "barEnding")
+        ret = ET.SubElement(others, "repeatEndingText", cmper="3")
+        ET.SubElement(ret, "rptText").text = "1.-3."
+
+    score = _convert_notation_fixture(tmp_path, change)
+    _assert_musicxml_ordering(score)
+
+    p1_m1 = score.find("./part[@id='P1']/measure[@number='1']")
+    assert p1_m1.findtext("attributes/key/fifths") == "6"
+    assert p1_m1.findtext("attributes/transpose/diatonic") == "-2"
+    assert p1_m1.findtext("attributes/transpose/chromatic") == "-3"
+    # Note 1 was F#4 (concert tonic in F# major) -> minor 3rd up = A4
+    p1_n1 = p1_m1.find("note")
+    assert p1_n1.findtext("pitch/step") == "A"
+    assert p1_n1.findtext("pitch/alter") is None
+    assert [(l.get("number"), l.findtext("text")) for l in p1_n1.findall("lyric")] == [("1", "La"), ("2", "Oh")]
+
+    p2_m1 = score.find("./part[@id='P2']/measure[@number='1']")
+    assert p2_m1.findtext("attributes/key/fifths") == "-4"
+    assert p2_m1.findtext("attributes/transpose/diatonic") == "-1"
+    assert p2_m1.findtext("attributes/transpose/chromatic") == "-2"
+
+    p1_m3 = score.find("./part[@id='P1']/measure[@number='3']")
+    assert p1_m3.findtext("barline[@location='left']/ending") == "1.-3."
+
+
 @pytest.mark.parametrize("field", ["measure_number", "staff_index", "voice_index"])
 def test_manifest_rejects_invalid_object_indices(field: str) -> None:
     doc = parse_enigma(SAMPLE_ENIGMA_XML.encode("utf-8"))

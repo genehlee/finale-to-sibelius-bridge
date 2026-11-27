@@ -91,6 +91,10 @@
         if (staveSpaces > 0) {
             score.EngravingRules.SpacesBetweenStaves = staveSpaces;
         }
+        sysSpaces = {{SPACES_BETWEEN_SYSTEMS}};
+        if (sysSpaces > 0) {
+            score.EngravingRules.SpacesBetweenSystems = sysSpaces;
+        }
         return True;
     }"
 

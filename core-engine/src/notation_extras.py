@@ -15,11 +15,15 @@ from finale_file_parser.enigma.document import (
     Record,
     field_int,
 )
+from finale_file_parser.enigma.clef import ClefSign, clef_definitions
 from finale_file_parser.enigma.key import decode_key
 from finale_file_parser.enigma.location import effective_keys, locate_entries
+from finale_file_parser.enigma.lyrics import LyricKind, lyrics_by_entry
 from finale_file_parser.enigma.music import Note, read_entry
 from finale_file_parser.enigma.pitch import StaffTransposition, read_transposition, spell_note
 from finale_file_parser.enigma.text import plain_text
+from finale_file_parser.enigma.timesig import TimeSignature as EnigmaTimeSignature
+from finale_file_parser.enigma.timesig import read_time_signature
 from finale_file_parser.enigma.tuplet import entry_chain, sounded_durations, tuplets_by_entry
 from lxml import etree
 
@@ -710,3 +714,568 @@ def apply_chord_symbols(
             etree.SubElement(harmony, "staff").text = str(local_staff)
 
         _insert_dir_before_notes(measure_map[(pid, meas_num)], harmony)
+
+
+def _composite_pairs(
+    doc: EnigmaDocument,
+    upper_id: Optional[int],
+    lower_id: Optional[int],
+    is_alt_num: bool,
+    is_alt_den: bool,
+) -> Optional[List[Tuple[str, int, int]]]:
+    if not is_alt_num and not is_alt_den:
+        return None
+
+    upper_groups: List[List[int]] = []
+    if is_alt_num and upper_id is not None:
+        up_rec = doc.others.get("timeUpper", upper_id)
+        if up_rec is None:
+            return None
+        raw = up_rec.fields.get("tudata")
+        items = raw if isinstance(raw, tuple) else (raw,) if isinstance(raw, Record) else ()
+        for item in items:
+            if not isinstance(item, Record):
+                continue
+            val = field_int(item.fields.get("integer"))
+            if val is None or val <= 0:
+                continue
+            if "startGroup" in item.fields or not upper_groups:
+                upper_groups.append([])
+            upper_groups[-1].append(val)
+    elif upper_id is not None and upper_id > 0:
+        upper_groups = [[upper_id]]
+
+    lower_groups: List[List[int]] = []
+    if is_alt_den and lower_id is not None:
+        lo_rec = doc.others.get("timeLower", lower_id)
+        if lo_rec is None:
+            return None
+        raw = lo_rec.fields.get("tldata")
+        items = raw if isinstance(raw, tuple) else (raw,) if isinstance(raw, Record) else ()
+        for item in items:
+            if not isinstance(item, Record):
+                continue
+            val = field_int(item.fields.get("integer"))
+            if val is None or val <= 0:
+                continue
+            if "startGroup" in item.fields or not lower_groups:
+                lower_groups.append([])
+            lower_groups[-1].append(val)
+    elif lower_id is not None and lower_id > 0:
+        lower_groups = [[lower_id]]
+
+    if not upper_groups or not lower_groups:
+        return None
+
+    pairs: List[Tuple[str, int, int]] = []
+    count = min(len(upper_groups), len(lower_groups))
+    for i in range(count):
+        u_vals = upper_groups[i]
+        unit_edu = lower_groups[i][0]
+        if unit_edu <= 0 or 4096 % unit_edu != 0:
+            return None
+        beat_type = 4096 // unit_edu
+        beats_expr = "+".join(str(v) for v in u_vals)
+        total_edu = sum(u_vals) * unit_edu
+        pairs.append((beats_expr, beat_type, total_edu))
+    return pairs or None
+
+
+def _edu_to_simple_time(total_edu: int) -> Tuple[int, int]:
+    for unit in (1024, 512, 256, 128, 64, 32):
+        if total_edu % unit == 0:
+            return total_edu // unit, unit
+    return 4, 1024
+
+
+@dataclass(frozen=True)
+class KeyWrapOverride:
+    staff: int
+    measure: int
+    interval: int
+    raw_written_fifths: int
+    wrapped_written_fifths: int
+
+
+def prepare_export_safety(
+    doc: EnigmaDocument,
+) -> Tuple[EnigmaDocument, Dict[int, List[Tuple[str, int]]], Dict[int, List[KeyWrapOverride]]]:
+    composite_timesigs: Dict[int, List[Tuple[str, int]]] = {}
+    new_others: List[Record] = []
+    others_changed = False
+
+    for rec in doc.others.records:
+        if rec.tag == "measSpec" and _is_score_record(rec):
+            meas_num = field_int(rec.attrs.get("cmper"))
+            alt_num = _record_flag(rec, "altNumTsig")
+            alt_den = _record_flag(rec, "altDenTsig")
+            if meas_num is not None and (alt_num or alt_den):
+                b_raw = field_int(rec.fields.get("beats"))
+                d_raw = field_int(rec.fields.get("divbeat"))
+                pairs = _composite_pairs(doc, b_raw, d_raw, alt_num, alt_den)
+                if pairs:
+                    total_edu = sum(p[2] for p in pairs)
+                    safe_beats, safe_divbeat = _edu_to_simple_time(total_edu)
+                    fields = dict(rec.fields)
+                    fields["beats"] = str(safe_beats)
+                    fields["divbeat"] = str(safe_divbeat)
+                    rec = replace(rec, fields=fields)
+                    others_changed = True
+                    composite_timesigs[meas_num] = [(p[0], p[1]) for p in pairs]
+        new_others.append(rec)
+
+    # Check for +-7 key wrap overflow on transposing staves
+    keys = effective_keys(doc)
+    key_wrap_by_staff: Dict[int, List[KeyWrapOverride]] = defaultdict(list)
+    overflow_staves: set[int] = set()
+    for rec in new_others:
+        if rec.tag != "staffSpec" or not _is_score_record(rec):
+            continue
+        staff = field_int(rec.attrs.get("cmper"))
+        if staff is None:
+            continue
+        trans = read_transposition(rec)
+        if trans.adjust == 0:
+            continue
+        t_rec = rec.fields.get("transposition")
+        no_key_opt = isinstance(t_rec, Record) and "noKeyOpt" in t_rec.fields
+        for meas_num, raw_key in keys.items():
+            concert = decode_key(raw_key)
+            raw_written = concert.fifths + trans.adjust
+            if not (-7 <= raw_written <= 7) and not no_key_opt:
+                overflow_staves.add(staff)
+                wrapped = raw_written - 12 if raw_written > 7 else raw_written + 12
+                key_wrap_by_staff[staff].append(
+                    KeyWrapOverride(
+                        staff=staff,
+                        measure=meas_num,
+                        interval=trans.interval,
+                        raw_written_fifths=raw_written,
+                        wrapped_written_fifths=wrapped,
+                    )
+                )
+
+    if overflow_staves:
+        adjusted_others: List[Record] = []
+        for rec in new_others:
+            if rec.tag == "staffSpec" and _is_score_record(rec):
+                staff = field_int(rec.attrs.get("cmper"))
+                if staff in overflow_staves:
+                    t_rec = rec.fields.get("transposition")
+                    if isinstance(t_rec, Record):
+                        ks = t_rec.fields.get("keysig")
+                        if isinstance(ks, Record):
+                            ks_fields = dict(ks.fields)
+                            ks_fields["adjust"] = "0"
+                            t_fields = dict(t_rec.fields)
+                            t_fields["keysig"] = replace(ks, fields=ks_fields)
+                            s_fields = dict(rec.fields)
+                            s_fields["transposition"] = replace(t_rec, fields=t_fields)
+                            rec = replace(rec, fields=s_fields)
+                            others_changed = True
+            adjusted_others.append(rec)
+        new_others = adjusted_others
+
+    if not others_changed:
+        return doc, composite_timesigs, dict(key_wrap_by_staff)
+    safe_doc = EnigmaDocument(
+        version=doc.version,
+        header=doc.header,
+        mappings=doc.mappings,
+        options=doc.options,
+        others=OthersPool(tuple(new_others)),
+        details=doc.details,
+        entries=doc.entries,
+        texts=doc.texts,
+    )
+    return safe_doc, composite_timesigs, dict(key_wrap_by_staff)
+
+
+_MAJOR_PERFECT_SEMI = (0, 2, 4, 5, 7, 9, 11)
+_DIATONIC_LETTERS = "CDEFGAB"
+_LETTER_SEMITONES = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}
+_SHARP_ORDER = "FCGDAEB"
+_FLAT_ORDER = "BEADGCF"
+
+
+def _chromatic_semitones(diatonic: int, alteration: int) -> int:
+    if diatonic >= 0:
+        return (diatonic // 7) * 12 + _MAJOR_PERFECT_SEMI[diatonic % 7] + alteration
+    d = abs(diatonic)
+    return -((d // 7) * 12 + _MAJOR_PERFECT_SEMI[d % 7]) + alteration
+
+
+def _shift_pitch_element(pitch_el: etree._Element, diatonic: int, semitones: int) -> None:
+    step = pitch_el.findtext("step")
+    oct_str = pitch_el.findtext("octave")
+    if step not in _LETTER_SEMITONES or oct_str is None:
+        return
+    octave = int(oct_str)
+    alter = field_int(pitch_el.findtext("alter")) or 0
+    midi = (octave + 1) * 12 + _LETTER_SEMITONES[step] + alter + semitones
+    dpos = octave * 7 + _DIATONIC_LETTERS.index(step) + diatonic
+    new_oct, new_idx = divmod(dpos, 7)
+    new_step = _DIATONIC_LETTERS[new_idx]
+    new_alt = midi - ((new_oct + 1) * 12 + _LETTER_SEMITONES[new_step])
+    pitch_el.find("step").text = new_step
+    alt_el = pitch_el.find("alter")
+    if new_alt == 0:
+        if alt_el is not None:
+            pitch_el.remove(alt_el)
+    else:
+        if alt_el is None:
+            alt_el = etree.Element("alter")
+            pitch_el.insert(1, alt_el)
+        alt_el.text = str(new_alt)
+    pitch_el.find("octave").text = str(new_oct)
+    parent = pitch_el.getparent()
+    if parent is not None:
+        acc_el = parent.find("accidental")
+        if acc_el is not None and new_alt in _ALTER_TO_ACCIDENTAL:
+            acc_el.text = _ALTER_TO_ACCIDENTAL[new_alt]
+
+
+def _append_transpose_elem(attrs: etree._Element, total_diatonic: int, total_chromatic: int) -> None:
+    if attrs.find("transpose") is not None:
+        return
+    sign = 1 if total_diatonic >= 0 else -1
+    octaves = sign * (abs(total_diatonic) // 7)
+    tr = etree.SubElement(attrs, "transpose")
+    etree.SubElement(tr, "diatonic").text = str(total_diatonic - 7 * octaves)
+    etree.SubElement(tr, "chromatic").text = str(total_chromatic - 12 * octaves)
+    if octaves:
+        etree.SubElement(tr, "octave-change").text = str(octaves)
+
+
+def apply_chromatic_transpositions(root: etree._Element, doc: EnigmaDocument) -> None:
+    chrom_by_part: Dict[str, Tuple[int, int]] = {}
+    for rec in doc.others.of_tag("staffSpec"):
+        if not _is_score_record(rec):
+            continue
+        staff = field_int(rec.attrs.get("cmper"))
+        if staff is None:
+            continue
+        tr = rec.fields.get("transposition")
+        if not isinstance(tr, Record):
+            continue
+        chrom = tr.fields.get("chromatic")
+        if isinstance(chrom, Record):
+            diat = field_int(chrom.fields.get("diatonic")) or 0
+            alt = field_int(chrom.fields.get("alteration")) or 0
+            if diat != 0 or alt != 0:
+                chrom_by_part[f"P{staff}"] = (diat, _chromatic_semitones(diat, alt))
+
+    if not chrom_by_part:
+        return
+
+    for part in root.findall("part"):
+        pid = part.attrib.get("id", "")
+        if pid not in chrom_by_part:
+            continue
+        diat, semi = chrom_by_part[pid]
+        for idx, meas in enumerate(part.findall("measure")):
+            if idx == 0:
+                attrs = meas.find("attributes")
+                if attrs is not None:
+                    _append_transpose_elem(attrs, -diat, -semi)
+            for note_el in meas.findall("note"):
+                pitch_el = note_el.find("pitch")
+                if pitch_el is not None:
+                    _shift_pitch_element(pitch_el, diat, semi)
+
+
+def apply_key_wrap_overrides(
+    root: etree._Element,
+    doc: EnigmaDocument,
+    key_wrap_by_staff: Dict[int, List[KeyWrapOverride]],
+) -> None:
+    if not key_wrap_by_staff:
+        return
+    trans_by_staff = {
+        field_int(r.attrs.get("cmper")): read_transposition(r)
+        for r in doc.others.of_tag("staffSpec")
+        if _is_score_record(r) and field_int(r.attrs.get("cmper")) is not None
+    }
+    for staff, overrides in key_wrap_by_staff.items():
+        part = root.find(f"part[@id='P{staff}']")
+        if part is None:
+            continue
+        trans = trans_by_staff.get(staff)
+        if trans is None:
+            continue
+        by_meas = {ov.measure: ov for ov in overrides}
+        # Note: export_doc set keysig.adjust=0 for this entire staff, so shift ALL measures cleanly
+        # Measures in by_meas wrap +-12 fifths (+-1 diatonic enharmonic step with 0 semitones)
+        semi = (7 * trans.adjust) % 12 + 12 * (trans.interval // 7)
+        for idx, meas in enumerate(part.findall("measure")):
+            m_num = field_int(meas.attrib.get("number"))
+            if m_num is None:
+                continue
+            ov = by_meas.get(m_num)
+            kf = meas.find("attributes/key/fifths")
+            if kf is not None and kf.text is not None:
+                c_fifths = int(kf.text)
+                if ov is not None:
+                    kf.text = str(ov.wrapped_written_fifths)
+                else:
+                    kf.text = str(c_fifths + trans.adjust)
+            if idx == 0:
+                attrs = meas.find("attributes")
+                if attrs is not None:
+                    for old in attrs.findall("transpose"):
+                        attrs.remove(old)
+                    _append_transpose_elem(attrs, -trans.interval, -semi)
+
+            # Transpose concert notes to written (and enharmonically shift +-12 fifths if wrapped)
+            enh_step = 0
+            if ov is not None:
+                enh_step = -7 if ov.raw_written_fifths > 7 else 7
+                # Shifting fifths by -12 (e.g. G# -> Ab, +8 -> -4): diatonic letter shifts UP 1 step (G->A, +1) or DOWN?
+                # C# (+7) vs Db (-5): C -> D (+1 step) for -12 fifths; Cb (-7) vs B (+5): C -> B (-1 step) for +12 fifths!
+                enh_step = 1 if ov.raw_written_fifths > 7 else -1
+            for note_el in meas.findall("note"):
+                pitch_el = note_el.find("pitch")
+                if pitch_el is not None:
+                    _shift_pitch_element(pitch_el, trans.interval + enh_step, semi)
+
+
+def apply_time_signatures_and_barlines(
+    root: etree._Element,
+    doc: EnigmaDocument,
+    composite_timesigs: Dict[int, List[Tuple[str, int]]],
+) -> None:
+    meas_specs = {
+        field_int(r.attrs.get("cmper")): r
+        for r in doc.others.of_tag("measSpec")
+        if _is_score_record(r) and field_int(r.attrs.get("cmper")) is not None
+    }
+    barline_map = {
+        "dash": "dashed",
+        "partial": "tick",
+        "solid": "heavy",
+        "none": "none",
+    }
+
+    for part in root.findall("part"):
+        prev_displayed: Optional[Tuple[Tuple[Tuple[str, int], ...], bool]] = None
+        for meas in part.findall("measure"):
+            m_num = field_int(meas.attrib.get("number"))
+            if m_num is None or m_num not in meas_specs:
+                continue
+            spec = meas_specs[m_num]
+
+            # Barlines (dashed / tick / heavy / none)
+            bl_type = spec.fields.get("barline")
+            if isinstance(bl_type, str) and bl_type in barline_map:
+                if meas.find("barline[@location='right']") is None:
+                    bl = etree.SubElement(meas, "barline", {"location": "right"})
+                    etree.SubElement(bl, "bar-style").text = barline_map[bl_type]
+
+            # Time signature: display override, composite, or abbreviated symbol
+            attrs = meas.find("attributes")
+            time_el = attrs.find("time") if attrs is not None else None
+            use_disp = _record_flag(spec, "useDisplayTimesig")
+            disp_alt_num = _record_flag(spec, "displayAltNumTsig")
+            disp_alt_den = _record_flag(spec, "displayAltDenTsig")
+            abbrv = _record_flag(spec, "abbrvTime")
+
+            pairs: Optional[List[Tuple[str, int]]] = None
+            if use_disp:
+                if disp_alt_num or disp_alt_den:
+                    d_pairs = _composite_pairs(
+                        doc,
+                        field_int(spec.fields.get("dispBeats")),
+                        field_int(spec.fields.get("dispDivbeat")),
+                        disp_alt_num,
+                        disp_alt_den,
+                    )
+                    if d_pairs:
+                        pairs = [(p[0], p[1]) for p in d_pairs]
+                else:
+                    try:
+                        db = field_int(spec.fields.get("dispBeats"))
+                        dd = field_int(spec.fields.get("dispDivbeat"))
+                        if db and dd:
+                            ts = EnigmaTimeSignature(beats=db, division_edu=dd)
+                            pairs = [(str(ts.numerator), ts.denominator)]
+                    except Exception:
+                        pairs = None
+            elif m_num in composite_timesigs:
+                pairs = composite_timesigs[m_num]
+            else:
+                try:
+                    ts = read_time_signature(spec)
+                    actual_pairs = [(str(ts.numerator), ts.denominator)]
+                    if prev_displayed is not None and (tuple(actual_pairs), abbrv) != prev_displayed:
+                        pairs = actual_pairs
+                except Exception:
+                    pass
+
+            if pairs is not None:
+                if attrs is None:
+                    attrs = etree.Element("attributes")
+                    insert_at = 1 if (len(meas) and meas[0].tag == "barline" and meas[0].get("location") == "left") else 0
+                    meas.insert(insert_at, attrs)
+                if time_el is None:
+                    time_el = etree.Element("time")
+                    insert_at = len(attrs)
+                    for idx, child in enumerate(attrs):
+                        if child.tag not in {"divisions", "key"}:
+                            insert_at = idx
+                            break
+                    attrs.insert(insert_at, time_el)
+                else:
+                    time_el.clear()
+                for b_str, bt in pairs:
+                    etree.SubElement(time_el, "beats").text = b_str
+                    etree.SubElement(time_el, "beat-type").text = str(bt)
+
+            if time_el is not None:
+                if abbrv:
+                    b_txt = time_el.findtext("beats")
+                    bt_txt = time_el.findtext("beat-type")
+                    if b_txt == "4" and bt_txt == "4":
+                        time_el.set("symbol", "common")
+                    elif b_txt == "2" and bt_txt == "2":
+                        time_el.set("symbol", "cut")
+                cur_pairs = tuple(
+                    (b.text or "", int(bt.text))
+                    for b, bt in zip(time_el.findall("beats"), time_el.findall("beat-type"))
+                    if bt.text is not None
+                )
+                prev_displayed = (cur_pairs, abbrv)
+
+
+def apply_mid_measure_clefs(root: etree._Element, doc: EnigmaDocument) -> None:
+    clef_table = clef_definitions(doc)
+    signs = {
+        ClefSign.G: ("G", 2, None),
+        ClefSign.F: ("F", 4, None),
+        ClefSign.C: ("C", 3, None),
+        ClefSign.SHAPE: ("percussion", None, None),
+    }
+    octave_chars = {86: ("G", 2, -1), 160: ("G", 2, 1), 230: ("F", 4, -1)}
+
+    def _clef_elem(clef_idx: int) -> Optional[etree._Element]:
+        cdef = clef_table.get(clef_idx)
+        if cdef is None:
+            return None
+        if not cdef.is_shape and cdef.clef_char in octave_chars:
+            s, l, oct_c = octave_chars[cdef.clef_char]
+        elif cdef.sign in signs:
+            s, l, oct_c = signs[cdef.sign]
+        else:
+            return None
+        el = etree.Element("clef")
+        etree.SubElement(el, "sign").text = s
+        if l is not None:
+            etree.SubElement(el, "line").text = str(l)
+        if oct_c is not None:
+            etree.SubElement(el, "clef-octave-change").text = str(oct_c)
+        return el
+
+    for gf in doc.details.of_tag("gfhold"):
+        if not _is_score_record(gf) or "clefListID" not in gf.fields:
+            continue
+        staff = field_int(gf.attrs.get("cmper1"))
+        meas_num = field_int(gf.attrs.get("cmper2"))
+        clist_id = field_int(gf.fields.get("clefListID"))
+        if staff is None or meas_num is None or clist_id is None:
+            continue
+        part = root.find(f"part[@id='P{staff}']")
+        if part is None:
+            continue
+        meas = part.find(f"measure[@number='{meas_num}']")
+        if meas is None:
+            continue
+        divs = field_int(part.findtext("measure/attributes/divisions")) or 1
+
+        items: List[Tuple[int, int]] = []
+        for cl_rec in doc.others.all_with("clefList", clist_id):
+            if not _is_score_record(cl_rec):
+                continue
+            c_idx = field_int(cl_rec.fields.get("clef"))
+            x_edu = field_int(cl_rec.fields.get("xEduPos")) or 0
+            if c_idx is not None:
+                items.append((x_edu, c_idx))
+        items.sort(key=lambda pair: pair[0])
+        if not items:
+            continue
+
+        # Map notes in first voice to their start division
+        note_starts: List[Tuple[int, etree._Element]] = []
+        cursor = 0
+        first_voice: Optional[str] = None
+        for child in meas:
+            if child.tag != "note" or child.find("chord") is not None:
+                continue
+            v = child.findtext("voice") or "1"
+            if first_voice is None:
+                first_voice = v
+            if v != first_voice:
+                continue
+            note_starts.append((cursor, child))
+            cursor += field_int(child.findtext("duration")) or 0
+
+        for x_edu, c_idx in items:
+            if x_edu <= 0:
+                continue
+            target_div = int(round(x_edu * divs / _EDU_PER_QUARTER))
+            target_note = min(note_starts, key=lambda pair: abs(pair[0] - target_div))[1] if note_starts else None
+            c_el = _clef_elem(c_idx)
+            if c_el is not None and target_note is not None:
+                attr_el = etree.Element("attributes")
+                attr_el.append(c_el)
+                meas.insert(list(meas).index(target_note), attr_el)
+
+
+def apply_chorus_section_lyrics(
+    doc: EnigmaDocument,
+    note_by_part_entry: Dict[Tuple[str, int], Tuple[int, etree._Element]],
+) -> None:
+    by_entry = lyrics_by_entry(doc)
+    if not by_entry:
+        return
+    all_tracks = sorted(
+        {(lyr.kind, lyr.number) for lyr_list in by_entry.values() for lyr in lyr_list},
+        key=lambda item: ({LyricKind.VERSE: 0, LyricKind.CHORUS: 1, LyricKind.SECTION: 2}[item[0]], item[1]),
+    )
+    if not any(kind != LyricKind.VERSE for kind, _ in all_tracks):
+        return
+    track_num = {key: idx for idx, key in enumerate(all_tracks, start=1)}
+    locs = locate_entries(doc)
+    for entnum, lyr_list in by_entry.items():
+        for loc in locs.get(entnum, ()):
+            found = note_by_part_entry.get((f"P{loc.staff}", entnum))
+            if found is None:
+                continue
+            note_el = found[1]
+            sorted_lyrs = sorted(lyr_list, key=lambda item: ({LyricKind.VERSE: 0, LyricKind.CHORUS: 1, LyricKind.SECTION: 2}[item.kind], item.number))
+            for lyr_el, lyr_obj in zip(note_el.findall("lyric"), sorted_lyrs):
+                lyr_el.set("number", str(track_num[(lyr_obj.kind, lyr_obj.number)]))
+                if lyr_obj.kind != LyricKind.VERSE:
+                    lyr_el.set("name", f"{lyr_obj.kind.value.title()} {lyr_obj.number}")
+
+
+def apply_repeat_ending_texts(root: etree._Element, doc: EnigmaDocument) -> None:
+    custom: Dict[int, str] = {}
+    for rec in doc.others.of_tag("repeatEndingText"):
+        if not _is_score_record(rec):
+            continue
+        meas = field_int(rec.attrs.get("cmper"))
+        txt = rec.fields.get("rptText")
+        if meas is not None and isinstance(txt, str):
+            cleaned = plain_text(txt).strip()
+            if cleaned:
+                custom[meas] = cleaned
+    if not custom:
+        return
+    for meas in root.findall(".//measure"):
+        m_num = field_int(meas.attrib.get("number"))
+        if m_num is None or m_num not in custom:
+            continue
+        for ending in meas.findall("barline/ending"):
+            if ending.get("number") == "":
+                ending.set("number", "1")
+            if ending.get("type") == "start":
+                ending.text = custom[m_num]

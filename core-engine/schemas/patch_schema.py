@@ -56,6 +56,7 @@ class PageGeometry(BaseModel):
     first_system_indent_mm: Optional[float] = None
     subsequent_system_indent_mm: Optional[float] = None
     spaces_between_staves: Optional[float] = None
+    spaces_between_systems: Optional[float] = None
 
 
 class MeasureBreakPatch(BaseModel):

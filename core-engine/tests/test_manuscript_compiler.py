@@ -95,6 +95,7 @@ def _sample_manifest(preset: PresetMode = PresetMode.STRICT) -> PatchManifest:
             first_system_indent_mm=12.7,
             subsequent_system_indent_mm=2.5,
             spaces_between_staves=9.0,
+            spaces_between_systems=10.5,
         ),
         measure_breaks=[
             MeasureBreakPatch(measure_number=2, break_type=BreakType.NONE, lock_system=False),
@@ -243,6 +244,8 @@ def test_compile_manifest_generates_valid_utf16le_plg(tmp_path: Path) -> None:
     assert "subIndentMm = 2.5;" in geom_body
     assert "staveSpaces = 9.0;" in geom_body
     assert "score.EngravingRules.SpacesBetweenStaves = staveSpaces;" in geom_body
+    assert "sysSpaces = 10.5;" in geom_body
+    assert "score.EngravingRules.SpacesBetweenSystems = sysSpaces;" in geom_body
     assert "topMarginMm = 12.0;" in geom_body
     assert "bottomMarginMm = 10.0;" in geom_body
     assert "leftMarginMm = 9.0;" in geom_body
